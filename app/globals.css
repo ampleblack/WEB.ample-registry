@@ -1,26 +1,126 @@
 @import "tailwindcss";
 
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
+  --background: #000000;
+  --foreground: #ffffff;
 }
 
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
+  --font-sans: var(--font-inter), -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-display: var(--font-display), Impact, "Arial Narrow", sans-serif;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
+html,
+body {
+  background-color: #000000;
+  color: #ffffff;
+  overflow-x: hidden;
+}
+
+/* Animations for AMPLE REGISTRY hero title and prism fins */
+@keyframes titleReveal {
+  0% {
+    opacity: 0;
+    transform: translateY(28px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
   }
 }
 
-body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+@keyframes prismWave {
+  0%, 100% {
+    transform: scaleY(1) translateY(0px);
+    filter: brightness(1) saturate(1);
+  }
+  50% {
+    transform: scaleY(1.035) translateY(-1.5px);
+    filter: brightness(1.18) saturate(1.15);
+  }
+}
+
+.animate-title-line-1 {
+  animation: titleReveal 0.8s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-title-line-2 {
+  animation: titleReveal 0.85s cubic-bezier(0.22, 1, 0.36, 1) 0.14s both;
+}
+
+.prism-fin {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: prismWave 3.6s ease-in-out infinite;
+  transition: transform 0.35s cubic-bezier(0.22, 1, 0.36, 1), filter 0.35s ease;
+}
+
+.prism-group:hover .prism-fin {
+  filter: brightness(1.22) saturate(1.2);
+}
+
+@keyframes iosSpinnerFade {
+  0% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0.18;
+  }
+}
+
+.ios-spinner-spoke {
+  animation: iosSpinnerFade 1s linear infinite;
+}
+
+@keyframes successRingPop {
+  0% {
+    opacity: 0;
+    transform: scale(0.75);
+  }
+  65% {
+    opacity: 1;
+    transform: scale(1.06);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes successTickDraw {
+  0% {
+    stroke-dashoffset: 36;
+  }
+  100% {
+    stroke-dashoffset: 0;
+  }
+}
+
+.animate-success-ring {
+  animation: successRingPop 0.45s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-success-tick {
+  stroke-dasharray: 36;
+  stroke-dashoffset: 36;
+  animation: successTickDraw 0.45s cubic-bezier(0.22, 1, 0.36, 1) 0.18s forwards;
+}
+
+.osm-dark-tiles .leaflet-tile-pane {
+  filter: invert(100%) hue-rotate(180deg) brightness(95%) contrast(90%) grayscale(30%);
+}
+
+@media print {
+  @page {
+    size: A4;
+    margin: 12mm;
+  }
+
+  html,
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
 }
