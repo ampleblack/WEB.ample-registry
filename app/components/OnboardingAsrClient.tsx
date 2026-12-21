@@ -4,22 +4,67 @@ import React, { useState, useEffect, useRef } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { TopNav } from "./TopNav";
-import { QrScannerModal } from "./QrScannerModal";
 import { RealtimeOsmMap } from "./RealtimeOsmMap";
 import {
-  AsrRecord,
-  BusinessDetailsRecord,
-  K1FormRecord,
-  LicenceEntry,
-  SellingSetupRecord,
-  getAllAsrRecords,
-  normalizeAsrId,
-  saveBusinessDetails,
-  saveK1Form,
-  saveSellingDraft,
-  submitSellingSetup,
-} from "../lib/asrStore";
-import { CURRENT_EMPLOYEE, appendImmutableLog } from "../lib/logStore";
+  getAccessTokenRemainingSeconds,
+  getSystemSession,
+  logoutSystemSession,
+  refreshSystemSession,
+  SystemApiError,
+  type SystemAuthSession,
+} from "../lib/systemAuth";
+import {
+  addOnboardingLicence,
+  clearOnboardingVisitState,
+  closeOnboardingVisit,
+  confirmBusinessSection,
+  confirmK1Filing,
+  confirmOnboardingLocation,
+  deleteOnboardingLicence,
+  generateDossierPreview,
+  getK1Review,
+  getOnboardingSummary,
+  getOnboardingVisitState,
+  listOnboardingLicences,
+  type OnboardingApplicationData,
+  recordMerchantAcceptance,
+  reloadOnboardingApplication,
+  saveBusinessAndInterview,
+  saveSellingSetup,
+  submitOnboardingApplication,
+  updateOnboardingLicence,
+  uploadInterviewPhoto,
+  uploadInterviewVideo,
+  uploadK1Page,
+  uploadK1Pdf,
+} from "../lib/onboardingApi";
+
+interface LocalAsrView {
+  id: string;
+  shopName: string;
+  locality: string;
+  address: string;
+  primaryMobile: string;
+  secondaryMobile?: string;
+  email: string;
+  interviewedName: string;
+  role: string;
+  coordinates?: { lat: number; lng: number; zone: string };
+  photos?: { outside?: string; inside?: string };
+  sellingSetup?: { submittedBy: string; submittedAt: string };
+}
+
+interface LocalLicenceRow {
+  id: string;
+  licenceId?: string;
+  type: string;
+  number: string;
+  expiryDate: string;
+  docName?: string;
+  docDataUrl?: string;
+  docFile?: File;
+  dirty?: boolean;
+}
 
 function playConfirmChime() {
   try {
@@ -60,7 +105,13 @@ function playConfirmChime() {
     }
 
     setTimeout(() => {
-      void ctx.close();
+      try {
+        if (ctx.state === "running") {
+          void ctx.close().catch(() => { });
+        }
+      } catch {
+        // Ignore AudioContext close errors
+      }
     }, 800);
   } catch {
     // Ignore audio errors
@@ -102,8 +153,8 @@ function CustomSelect({
         onClick={() => setOpen((prev) => !prev)}
         aria-expanded={open}
         className={`w-full rounded-none px-3.5 py-2.5 text-sm flex items-center justify-between gap-2 transition-colors cursor-pointer ${isDark
-            ? "bg-black text-white hover:bg-zinc-950"
-            : "bg-white text-black hover:bg-zinc-50"
+          ? "bg-black text-white hover:bg-zinc-950"
+          : "bg-white text-black hover:bg-zinc-50"
           }`}
       >
         <span className="truncate">{value}</span>
@@ -139,12 +190,12 @@ function CustomSelect({
                   setOpen(false);
                 }}
                 className={`w-full text-left px-3.5 py-2 text-xs flex items-center justify-between transition-colors cursor-pointer ${active
-                    ? isDark
-                      ? "bg-white text-black font-medium"
-                      : "bg-black text-white font-medium"
-                    : isDark
-                      ? "text-zinc-300 hover:bg-zinc-900"
-                      : "text-zinc-700 hover:bg-zinc-100"
+                  ? isDark
+                    ? "bg-white text-black font-medium"
+                    : "bg-black text-white font-medium"
+                  : isDark
+                    ? "text-zinc-300 hover:bg-zinc-900"
+                    : "text-zinc-700 hover:bg-zinc-100"
                   }`}
               >
                 <span>{opt}</span>
@@ -183,21 +234,99 @@ const PACKAGING_MODES = [
   "Ample Packaging Kit Required",
 ] as const;
 
-function dataUrlToBlobUrl(dataUrl: string): string | null {
-  try {
-    const [header, base64] = dataUrl.split(",");
-    if (!base64) return null;
-    const mimeMatch = header.match(/data:([^;]+);/);
-    const mime = mimeMatch ? mimeMatch[1] : "application/pdf";
-    const binary = atob(base64);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) {
-      bytes[i] = binary.charCodeAt(i);
-    }
-    return URL.createObjectURL(new Blob([bytes], { type: mime }));
-  } catch {
-    return null;
-  }
+function R2UrlActions({
+  url,
+  isDark,
+}: {
+  url: string | null | undefined;
+  isDark: boolean;
+}) {
+  const [copied, setCopied] = useState(false);
+  if (!url || !url.startsWith("http")) return null;
+
+  const handleCopy = () => {
+    void navigator.clipboard?.writeText(url).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    });
+  };
+
+  return (
+    <span className="inline-flex items-center gap-1.5">
+      <button
+        type="button"
+        onClick={handleCopy}
+        className={`px-2 py-0.5 text-[10px] uppercase tracking-wider transition-colors cursor-pointer ${isDark
+            ? "bg-zinc-900 text-zinc-300 hover:text-white"
+            : "bg-zinc-200 text-zinc-800 hover:text-black"
+          }`}
+      >
+        {copied ? "Copied" : "Copy URL"}
+      </button>
+      <a
+        href={url}
+        target="_blank"
+        rel="noopener noreferrer"
+        className={`px-2 py-0.5 text-[10px] uppercase tracking-wider transition-colors ${isDark
+            ? "bg-zinc-900 text-blue-400 hover:text-blue-300"
+            : "bg-zinc-200 text-blue-700 hover:text-blue-900"
+          }`}
+      >
+        Open URL
+      </a>
+    </span>
+  );
+}
+
+function toApiBusinessType(label: string): string {
+  return label.toLowerCase().replace(/\s+/g, "_");
+}
+
+function fromApiBusinessType(val: string | null): string {
+  if (!val) return "Proprietorship";
+  const match = BUSINESS_TYPES.find(
+    (t) => t.toLowerCase().replace(/\s+/g, "_") === val.toLowerCase()
+  );
+  return match ?? "Proprietorship";
+}
+
+function toApiSettlement(label: string): string {
+  if (label === "T+2") return "T_PLUS_2";
+  if (label === "Weekly") return "WEEKLY";
+  return "T_PLUS_1_DAILY";
+}
+
+function toApiDays(label: string): string[] {
+  if (label === "All 7 Days") return ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+  if (label === "Mon–Fri") return ["mon", "tue", "wed", "thu", "fri"];
+  return ["mon", "tue", "wed", "thu", "fri", "sat"];
+}
+
+function toApiPackaging(label: string): string {
+  return label === "Ample Packaging Kit Required"
+    ? "ample_kit_required"
+    : "self_packaged";
+}
+
+function to24HourTime(raw: string, fallback: string): string {
+  const trimmed = raw.trim();
+  if (/^([01]\d|2[0-3]):[0-5]\d$/.test(trimmed)) return trimmed;
+  const m = /^(\d{1,2}):(\d{2})\s*(AM|PM)$/i.exec(trimmed);
+  if (!m) return fallback;
+  let hh = Number(m[1]);
+  const mm = m[2];
+  const meridiem = m[3].toUpperCase();
+  if (meridiem === "PM" && hh < 12) hh += 12;
+  if (meridiem === "AM" && hh === 12) hh = 0;
+  return `${String(hh).padStart(2, "0")}:${mm}`;
+}
+
+function parsePickupTimings(raw: string): { opensAt: string; closesAt: string } {
+  const parts = raw.split(/[–-]/).map((s) => s.trim());
+  return {
+    opensAt: to24HourTime(parts[0] ?? "", "10:00"),
+    closesAt: to24HourTime(parts[1] ?? "", "19:00"),
+  };
 }
 
 export function OnboardingAsrClient({ asrId }: { asrId: string }) {
@@ -207,10 +336,31 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
   const personVideoRef = useRef<HTMLVideoElement | null>(null);
   const personCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordTimersRef = useRef<{
+    interval?: number;
+    stopTimeout?: number;
+  }>({});
 
   const [isDark, setIsDark] = useState(true);
-  const [authOpen, setAuthOpen] = useState(false);
-  const [record, setRecord] = useState<AsrRecord | null>(null);
+  const [session, setSession] = useState<SystemAuthSession | null>(null);
+  const [tokenSecondsLeft, setTokenSecondsLeft] = useState<number | null>(null);
+
+  const [visitId, setVisitId] = useState<string | null>(null);
+  const [applicationId, setApplicationId] = useState<string | null>(null);
+  const [draftVersion, setDraftVersion] = useState<number>(1);
+  const [sourceVersion, setSourceVersion] = useState<string>("asr_v1");
+  const [mapVersion, setMapVersion] = useState<number>(0);
+  const [summaryId, setSummaryId] = useState<string | null>(null);
+  const [acceptanceId, setAcceptanceId] = useState<string | null>(null);
+  const [dossierId, setDossierId] = useState<string | null>(null);
+  const [dossierPreviewUrl, setDossierPreviewUrl] = useState<string | null>(null);
+  const [apiBusy, setApiBusy] = useState(false);
+  const [apiError, setApiError] = useState<string | null>(null);
+  const [loadingApp, setLoadingApp] = useState(true);
+
+  const [record, setRecord] = useState<LocalAsrView | null>(null);
+  const [userCoords, setUserCoords] = useState<{ lat: number; lng: number } | null>(null);
+  const [fitTrigger, setFitTrigger] = useState(0);
   const [locationConfirmed, setLocationConfirmed] = useState(false);
   const [section1Expanded, setSection1Expanded] = useState(true);
 
@@ -219,12 +369,7 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
   const [k1PdfName, setK1PdfName] = useState<string>("");
   const [k1PdfUrl, setK1PdfUrl] = useState<string | null>(null);
   const [k1PdfBlobUrl, setK1PdfBlobUrl] = useState<string | null>(null);
-  const [k1Pages, setK1Pages] = useState<[string | null, string | null, string | null]>([
-    null,
-    null,
-    null,
-  ]);
-  const [activeK1Page, setActiveK1Page] = useState<0 | 1 | 2>(0);
+  const [k1Pages, setK1Pages] = useState<string[]>([]);
   const [k1CamOpen, setK1CamOpen] = useState(false);
   const [k1CamError, setK1CamError] = useState<string | null>(null);
   const [k1Confirmed, setK1Confirmed] = useState(false);
@@ -245,15 +390,19 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
   const [interviewedEmail, setInterviewedEmail] = useState("");
   const [interviewedAddress, setInterviewedAddress] = useState("");
   const [captureModalMode, setCaptureModalMode] = useState<
-    "photo" | "video" | null
+    "photo" | "video" | "licence" | null
   >(null);
+  const [captureLicenceId, setCaptureLicenceId] = useState<string | null>(null);
   const [personCamError, setPersonCamError] = useState<string | null>(null);
+  const [personCaptureError, setPersonCaptureError] = useState<string | null>(
+    null
+  );
   const [personPhoto, setPersonPhoto] = useState<string | null>(null);
   const [personVideoUrl, setPersonVideoUrl] = useState<string | null>(null);
   const [isRecording, setIsRecording] = useState(false);
   const [recordSecondsLeft, setRecordSecondsLeft] = useState(8);
 
-  const [licences, setLicences] = useState<LicenceEntry[]>([
+  const [licences, setLicences] = useState<LocalLicenceRow[]>([
     { id: "lic-1", type: "GSTIN", number: "", expiryDate: "" },
   ]);
 
@@ -274,6 +423,128 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
   const [returnAddress, setReturnAddress] = useState("");
   const [termsAccepted, setTermsAccepted] = useState(false);
   const [submittedUnderReview, setSubmittedUnderReview] = useState(false);
+  const [submissionId, setSubmissionId] = useState<string | null>(null);
+
+  const hydrateFromApi = (data: OnboardingApplicationData) => {
+    setApplicationId(data.applicationId);
+    setDraftVersion(data.version);
+    setSourceVersion(data.sourceVersion);
+    setMapVersion(data.mapping.version);
+
+    const mappedCoords =
+      data.mapping.latitude !== null && data.mapping.longitude !== null
+        ? {
+          lat: data.mapping.latitude,
+          lng: data.mapping.longitude,
+          zone: data.shop.locality,
+        }
+        : undefined;
+
+    setRecord({
+      id: data.asrId,
+      shopName: data.shop.name,
+      locality: data.shop.locality,
+      address: data.shop.address,
+      primaryMobile: data.contact.primaryMobile,
+      secondaryMobile: data.contact.secondaryMobile ?? undefined,
+      email: data.contact.primaryEmail,
+      interviewedName: data.contact.interviewedPerson.name,
+      role: data.contact.interviewedPerson.role,
+      coordinates: mappedCoords,
+      photos: {
+        outside: data.mapping.outsidePhotoUrl ?? undefined,
+        inside: data.mapping.insidePhotoUrl ?? undefined,
+      },
+    });
+
+    setLocationConfirmed(data.confirmed.location);
+    if (data.confirmed.location) setSection1Expanded(false);
+
+    if (data.k1) {
+      setK1Mode(data.k1.mode);
+      setK1Confirmed(data.k1.confirmed);
+      if (data.k1.confirmed) setSection2Expanded(false);
+    }
+
+    setLegalName(data.business.legalName ?? data.shop.name);
+    setBusinessType(fromApiBusinessType(data.business.businessType));
+    setAuthorisedRep(
+      data.business.ownerOrAuthorisedRepresentative ??
+      data.contact.interviewedPerson.name
+    );
+    setProductCategories(
+      (data.business.productCategories.length > 0
+        ? data.business.productCategories
+        : data.shop.mainProducts
+      ).join(", ")
+    );
+    setBusinessEmail(data.business.officialEmail ?? data.contact.primaryEmail);
+    setRegisteredAddress(data.business.registeredAddress ?? data.shop.address);
+
+    setInterviewedName(
+      data.interview.name ?? data.contact.interviewedPerson.name
+    );
+    setInterviewedRole(
+      data.interview.role ?? data.contact.interviewedPerson.role
+    );
+    setInterviewedEmail(data.interview.email ?? data.contact.primaryEmail);
+    setInterviewedAddress(
+      data.interview.correspondenceAddress ?? data.shop.address
+    );
+
+    setPersonPhoto(data.interviewMedia.photoUrl ?? null);
+    setPersonVideoUrl(data.interviewMedia.videoUrl ?? null);
+
+    if (data.licences.length > 0) {
+      setLicences(
+        data.licences.map((l) => ({
+          id: l.licenceId,
+          licenceId: l.licenceId,
+          type: l.type,
+          number: l.number,
+          expiryDate: l.issueDate,
+          docName: l.documentId,
+          docDataUrl: l.previewUrl ?? undefined,
+        }))
+      );
+    }
+
+    setBusinessConfirmed(data.confirmed.business);
+    if (data.confirmed.business) setSection3Expanded(false);
+
+    setAccountHolder(
+      data.selling.accountHolderName ?? data.contact.interviewedPerson.name
+    );
+    setPickupFromShop(data.selling.pickup?.fromShop ?? true);
+    setPickupAddress(
+      data.selling.pickup?.address ??
+      `${data.shop.locality} — ${data.shop.address}`
+    );
+    setPickupContact(
+      data.selling.pickup?.contactName
+        ? `${data.selling.pickup.contactName} (${data.selling.pickup.phone ?? data.contact.primaryMobile})`
+        : `${data.contact.interviewedPerson.name} (${data.contact.primaryMobile})`
+    );
+    if (data.selling.pickup?.opensAt && data.selling.pickup?.closesAt) {
+      setPickupTimings(
+        `${data.selling.pickup.opensAt} – ${data.selling.pickup.closesAt}`
+      );
+    }
+    if (data.selling.pickup?.sameDayCutoff) {
+      setOrderCutoff(data.selling.pickup.sameDayCutoff);
+    }
+    setSameReturnAddress(data.selling.returns?.sameAsPickup ?? true);
+    setReturnAddress(
+      data.selling.returns?.address ??
+      `${data.shop.locality} — ${data.shop.address}`
+    );
+
+    if (data.status === "pending_review" || data.status === "approved") {
+      setSubmittedUnderReview(true);
+      setTermsAccepted(true);
+      setSection4Expanded(false);
+    }
+  };
 
   useEffect(() => {
     const saved = window.localStorage.getItem("ample-theme");
@@ -281,86 +552,118 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
       // eslint-disable-next-line react-hooks/set-state-in-effect
       setIsDark(false);
     }
-    const target = normalizeAsrId(asrId);
-    const found = getAllAsrRecords().find(
-      (r) => normalizeAsrId(r.id) === target
+
+    const current = getSystemSession();
+    if (!current) {
+      router.push("/");
+      return;
+    }
+    setSession(current);
+    setTokenSecondsLeft(getAccessTokenRemainingSeconds(current));
+
+    const cleanAsr = asrId.replace(/\s+/g, "");
+    const visitState = getOnboardingVisitState(cleanAsr);
+    if (!visitState) {
+      setLoadingApp(false);
+      setApiError(
+        "Active onboarding visit required. Start onboarding from Options with a fresh photo and badge scan."
+      );
+      return;
+    }
+
+    setVisitId(visitState.visitId);
+    setApplicationId(visitState.applicationId);
+    if (visitState.initialApplication) {
+      hydrateFromApi(visitState.initialApplication);
+    }
+
+    reloadOnboardingApplication(visitState.applicationId, visitState.visitId)
+      .then((fresh) => {
+        hydrateFromApi(fresh);
+        if (fresh.k1 && visitState.visitId) {
+          void getK1Review(fresh.applicationId, visitState.visitId)
+            .then((k1Rev) => {
+              if (k1Rev.mode === "pdf" && k1Rev.previewUrl) {
+                setK1PdfUrl(k1Rev.previewUrl);
+                setK1PdfBlobUrl(k1Rev.previewUrl);
+              } else if (k1Rev.mode === "photos" && k1Rev.pages) {
+                setK1Pages(
+                  k1Rev.pages
+                    .sort((a, b) => a.page - b.page)
+                    .map((p) => p.previewUrl)
+                    .filter((u): u is string => Boolean(u))
+                );
+              }
+            })
+            .catch(() => { });
+        }
+        if (fresh.licences.length > 0 && visitState.visitId) {
+          void listOnboardingLicences(fresh.applicationId, visitState.visitId)
+            .then((licRes) => {
+              if (licRes.items.length > 0) {
+                setLicences(
+                  licRes.items.map((l) => ({
+                    id: l.licenceId,
+                    licenceId: l.licenceId,
+                    type: l.type,
+                    number: l.number,
+                    expiryDate: l.issueDate,
+                    docName: l.documentId,
+                    docDataUrl: l.previewUrl ?? undefined,
+                  }))
+                );
+              }
+            })
+            .catch(() => { });
+        }
+      })
+      .catch((err) => {
+        setApiError(
+          err instanceof SystemApiError
+            ? err.message
+            : "Failed to load onboarding application."
+        );
+      })
+      .finally(() => setLoadingApp(false));
+  }, [asrId, router]);
+
+  useEffect(() => {
+    if (!record?.coordinates || !navigator.geolocation) return;
+    const watchId = navigator.geolocation.watchPosition(
+      (pos) => {
+        setUserCoords({
+          lat: pos.coords.latitude,
+          lng: pos.coords.longitude,
+        });
+      },
+      () => { },
+      { enableHighAccuracy: true, maximumAge: 5000, timeout: 10000 }
     );
-    setRecord(found ?? null);
-    if (found?.k1Form) {
-      setK1Mode(found.k1Form.mode);
-      setK1PdfName(found.k1Form.pdfName ?? "");
-      setK1PdfUrl(found.k1Form.pdfDataUrl ?? null);
-      if (found.k1Form.pdfDataUrl) {
-        setK1PdfBlobUrl(dataUrlToBlobUrl(found.k1Form.pdfDataUrl));
+    return () => navigator.geolocation.clearWatch(watchId);
+  }, [record?.coordinates]);
+
+  useEffect(() => {
+    if (!session) return;
+    let refreshing = false;
+    const interval = window.setInterval(async () => {
+      const latest = getSystemSession();
+      if (!latest) return;
+      const remaining = getAccessTokenRemainingSeconds(latest);
+      setTokenSecondsLeft(remaining);
+      if (remaining !== null && remaining <= 15 && !refreshing) {
+        refreshing = true;
+        const refreshed = await refreshSystemSession();
+        if (refreshed) {
+          setSession(refreshed);
+          setTokenSecondsLeft(getAccessTokenRemainingSeconds(refreshed));
+        } else {
+          router.push("/");
+        }
+        refreshing = false;
       }
-      if (found.k1Form.pages) {
-        setK1Pages(found.k1Form.pages);
-      }
-    }
-    if (found) {
-      setLegalName(found.businessDetails?.legalName ?? found.shopName);
-      setBusinessType(found.businessDetails?.businessType ?? "Proprietorship");
-      setAuthorisedRep(
-        found.businessDetails?.authorisedRep ?? found.interviewedName
-      );
-      setProductCategories(
-        found.businessDetails?.productCategories ?? found.mainProducts
-      );
-      setBusinessEmail(found.businessDetails?.businessEmail ?? found.email);
-      setRegisteredAddress(
-        found.businessDetails?.registeredAddress ?? found.address
-      );
-      setInterviewedName(
-        found.businessDetails?.interviewedName ?? found.interviewedName
-      );
-      setInterviewedRole(
-        found.businessDetails?.interviewedRole ?? found.role
-      );
-      setInterviewedEmail(
-        found.businessDetails?.interviewedEmail ?? found.email
-      );
-      setInterviewedAddress(
-        found.businessDetails?.interviewedAddress ?? found.address
-      );
-      if (found.businessDetails?.interviewedPhoto) {
-        setPersonPhoto(found.businessDetails.interviewedPhoto);
-      }
-      if (found.businessDetails?.licences?.length) {
-        setLicences(found.businessDetails.licences);
-      }
-      setAccountHolder(
-        found.sellingSetup?.accountHolder ?? found.interviewedName
-      );
-      setAccountNumber(found.sellingSetup?.accountNumber ?? "");
-      setIfsc(found.sellingSetup?.ifsc ?? "");
-      setSettlementCycle(found.sellingSetup?.settlementCycle ?? "T+1 Daily");
-      setPickupFromShop(found.sellingSetup?.pickupFromShop ?? true);
-      setPickupAddress(
-        found.sellingSetup?.pickupAddress ??
-        `${found.locality} — ${found.address}`
-      );
-      setPickupContact(
-        found.sellingSetup?.pickupContact ??
-        `${found.interviewedName} (${found.primaryMobile})`
-      );
-      setPickupTimings(
-        found.sellingSetup?.pickupTimings ?? "10:00 AM – 07:00 PM"
-      );
-      setPickupDays(found.sellingSetup?.pickupDays ?? "Mon–Sat");
-      setOrderCutoff(found.sellingSetup?.orderCutoff ?? "05:00 PM");
-      setPackagingMode(
-        found.sellingSetup?.packagingMode ?? "Self-Packaged"
-      );
-      setReturnAddress(
-        found.sellingSetup?.returnAddress ??
-        `${found.locality} — ${found.address}`
-      );
-      if (found.status === "Under review" || found.sellingSetup) {
-        setSubmittedUnderReview(true);
-        setTermsAccepted(true);
-      }
-    }
-  }, [asrId]);
+    }, 1000);
+    return () => window.clearInterval(interval);
+  }, [session, router]);
 
   // Camera stream for Interviewed Person live photo & 8s video overlay modal
   useEffect(() => {
@@ -370,13 +673,16 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
 
     async function startPersonCam() {
       setPersonCamError(null);
+      setPersonCaptureError(null);
       if (!navigator.mediaDevices?.getUserMedia) {
         setPersonCamError("Camera access is not supported in this browser.");
         return;
       }
       try {
         stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: "user" },
+          video: {
+            facingMode: captureModalMode === "licence" ? "environment" : "user",
+          },
           audio: captureModalMode === "video",
         });
         if (cancelled) {
@@ -391,7 +697,10 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
         // Retry video-only if mic permission is unavailable
         try {
           stream = await navigator.mediaDevices.getUserMedia({
-            video: { facingMode: "user" },
+            video: {
+              facingMode:
+                captureModalMode === "licence" ? "environment" : "user",
+            },
             audio: false,
           });
           if (cancelled) {
@@ -414,6 +723,13 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
 
     return () => {
       cancelled = true;
+      if (recordTimersRef.current.interval) {
+        window.clearInterval(recordTimersRef.current.interval);
+      }
+      if (recordTimersRef.current.stopTimeout) {
+        window.clearTimeout(recordTimersRef.current.stopTimeout);
+      }
+      recordTimersRef.current = {};
       if (
         mediaRecorderRef.current &&
         mediaRecorderRef.current.state !== "inactive"
@@ -472,54 +788,116 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
     });
   };
 
-  const handleConfirmLocation = () => {
-    if (!record?.coordinates) return;
-    playConfirmChime();
-    setLocationConfirmed(true);
-    setSection1Expanded(false);
-    appendImmutableLog({
-      action: "CONFIRM_SHOP_LOCATION",
-      target: `${record.id.slice(0, 4)} ${record.id.slice(4)} · ${record.shopName}`,
-      summary: "Confirmed shop details and entrance map pin during onboarding",
-      metadata: {
-        Coordinates: `${record.coordinates.lat.toFixed(4)}° N, ${record.coordinates.lng.toFixed(4)}° E`,
-        Merchant: `${record.interviewedName} (${record.primaryMobile})`,
-      },
-    });
+  const handleConfirmLocation = async () => {
+    if (!record?.coordinates || !applicationId || !visitId || apiBusy) return;
+    setApiBusy(true);
+    setApiError(null);
+    try {
+      const res = await confirmOnboardingLocation(
+        applicationId,
+        visitId,
+        draftVersion,
+        {
+          sourceVersion,
+          mapVersion,
+          entranceConfirmed: true,
+        }
+      );
+      setDraftVersion(res.version);
+      setMapVersion(res.mapVersion);
+      playConfirmChime();
+      setLocationConfirmed(true);
+      setSection1Expanded(false);
+    } catch (err) {
+      setApiError(
+        err instanceof SystemApiError
+          ? err.message
+          : "Failed to confirm shop location."
+      );
+    } finally {
+      setApiBusy(false);
+    }
   };
 
-  const handleK1PdfUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleK1PdfUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file) return;
+    if (!file || !applicationId || !visitId) return;
     setK1PdfName(file.name);
     const blobUrl = URL.createObjectURL(file);
     setK1PdfBlobUrl(blobUrl);
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === "string") {
-        setK1PdfUrl(reader.result);
+    setApiBusy(true);
+    setApiError(null);
+    try {
+      const res = await uploadK1Pdf(applicationId, visitId, draftVersion, file);
+      setDraftVersion(res.version);
+      let remoteUrl = res.previewUrl ?? null;
+      if (!remoteUrl) {
+        const rev = await getK1Review(applicationId, visitId).catch(() => null);
+        remoteUrl = rev?.previewUrl ?? null;
       }
-    };
-    reader.readAsDataURL(file);
+      const finalUrl = remoteUrl ?? blobUrl;
+      setK1PdfUrl(finalUrl);
+      setK1PdfBlobUrl(finalUrl);
+      setK1Confirmed(false);
+    } catch (err) {
+      setK1PdfUrl(null);
+      setApiError(
+        err instanceof SystemApiError ? err.message : "Failed to upload K-1 PDF."
+      );
+    } finally {
+      setApiBusy(false);
+    }
   };
 
-  const handleK1PageUpload = (
-    pageIndex: 0 | 1 | 2,
-    e: React.ChangeEvent<HTMLInputElement>
-  ) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === "string") {
-        setK1Pages((prev) => {
-          const next = [...prev] as [string | null, string | null, string | null];
-          next[pageIndex] = reader.result as string;
-          return next;
-        });
+  const uploadMultipleK1Pages = async (files: File[]) => {
+    if (!applicationId || !visitId || files.length === 0) return;
+    setApiBusy(true);
+    setApiError(null);
+    let currentVer = draftVersion;
+    const startPage = k1Pages.length + 1;
+    const uploadedUrls: string[] = [];
+
+    try {
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        const pageNum = startPage + i;
+        const res = await uploadK1Page(
+          applicationId,
+          visitId,
+          currentVer,
+          pageNum,
+          file
+        );
+        currentVer = res.version;
+        setDraftVersion(currentVer);
+        let remoteUrl = res.previewUrl ?? null;
+        if (!remoteUrl) {
+          const rev = await getK1Review(applicationId, visitId).catch(() => null);
+          remoteUrl = rev?.pages?.find((p) => p.page === pageNum)?.previewUrl ?? null;
+        }
+        uploadedUrls.push(remoteUrl ?? URL.createObjectURL(file));
       }
-    };
-    reader.readAsDataURL(file);
+      setK1Confirmed(false);
+      setK1Pages((prev) => [...prev, ...uploadedUrls]);
+    } catch (err) {
+      if (uploadedUrls.length > 0) {
+        setK1Pages((prev) => [...prev, ...uploadedUrls]);
+      }
+      setApiError(
+        err instanceof SystemApiError
+          ? err.message
+          : "Failed to upload K-1 page photo."
+      );
+    } finally {
+      setApiBusy(false);
+    }
+  };
+
+  const handleK1MultiUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const fileList = e.target.files;
+    if (!fileList || fileList.length === 0) return;
+    void uploadMultipleK1Pages(Array.from(fileList));
+    e.target.value = "";
   };
 
   const handleCaptureK1Page = () => {
@@ -533,58 +911,51 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
     if (!ctx) return;
 
     ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
-    const dataUrl = canvas.toDataURL("image/jpeg", 0.85);
-    setK1Pages((prev) => {
-      const next = [...prev] as [string | null, string | null, string | null];
-      next[activeK1Page] = dataUrl;
-      return next;
-    });
-    if (activeK1Page < 2) {
-      setActiveK1Page((activeK1Page + 1) as 0 | 1 | 2);
-    } else {
+    const nextNum = k1Pages.length + 1;
+    canvas.toBlob(
+      (blob) => {
+        if (!blob) return;
+        const file = new File([blob], `k1-page-${nextNum}.jpg`, {
+          type: "image/jpeg",
+        });
+        void uploadMultipleK1Pages([file]);
+      },
+      "image/jpeg",
+      0.88
+    );
+  };
+
+  const k1Ready = k1Mode === "pdf" ? Boolean(k1PdfUrl) : k1Pages.length >= 1;
+
+  const handleConfirmK1 = async () => {
+    if (!record || !k1Ready || !applicationId || !visitId || apiBusy) return;
+    setApiBusy(true);
+    setApiError(null);
+    try {
+      const res = await confirmK1Filing(
+        applicationId,
+        visitId,
+        draftVersion,
+        record.id
+      );
+      setDraftVersion(res.version);
+      playConfirmChime();
+      setK1Confirmed(true);
       setK1CamOpen(false);
+      setSection2Expanded(false);
+    } catch (err) {
+      setApiError(
+        err instanceof SystemApiError ? err.message : "Failed to confirm K-1."
+      );
+    } finally {
+      setApiBusy(false);
     }
   };
 
-  const k1Ready =
-    k1Mode === "pdf"
-      ? Boolean(k1PdfUrl)
-      : Boolean(k1Pages[0] && k1Pages[1] && k1Pages[2]);
-
-  const handleConfirmK1 = () => {
-    if (!record || !k1Ready) return;
-    const payload: K1FormRecord = {
-      mode: k1Mode,
-      pdfName: k1Mode === "pdf" ? k1PdfName : undefined,
-      pdfDataUrl: k1Mode === "pdf" ? k1PdfUrl ?? undefined : undefined,
-      pages: k1Mode === "photos" ? k1Pages : undefined,
-      filedAt: new Date().toLocaleDateString("en-GB", {
-        day: "2-digit",
-        month: "short",
-        year: "numeric",
-      }),
-    };
-    const updated = saveK1Form(record.id, payload);
-    if (updated) setRecord(updated);
-    playConfirmChime();
-    setK1Confirmed(true);
-    setK1CamOpen(false);
-    setSection2Expanded(false);
-    appendImmutableLog({
-      action: "CONFIRM_K1_FILING",
-      target: `${record.id.slice(0, 4)} ${record.id.slice(4)} · ${record.shopName}`,
-      summary: "Linked signed Form K-1 to ASR record during onboarding",
-      metadata: {
-        Format: k1Mode === "pdf" ? `PDF (${k1PdfName})` : "3 Page Photos",
-        "Filed Date": payload.filedAt,
-      },
-    });
-  };
-
-  const handleCapturePersonPhoto = () => {
+  const handleCaptureLicencePhoto = () => {
     const vid = personVideoRef.current;
     const canvas = personCanvasRef.current;
-    if (!vid || !canvas || vid.videoWidth === 0) return;
+    if (!vid || !canvas || vid.videoWidth === 0 || !captureLicenceId) return;
 
     canvas.width = vid.videoWidth;
     canvas.height = vid.videoHeight;
@@ -592,53 +963,226 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
     if (!ctx) return;
 
     ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
-    setPersonPhoto(canvas.toDataURL("image/jpeg", 0.85));
-    playConfirmChime();
-    setCaptureModalMode(null);
+    canvas.toBlob(
+      (blob) => {
+        if (!blob) return;
+        const filename = `licence-${Date.now()}.jpg`;
+        const file = new File([blob], filename, { type: "image/jpeg" });
+        updateLicenceRow(captureLicenceId, {
+          docName: filename,
+          docDataUrl: URL.createObjectURL(blob),
+          docFile: file,
+        });
+        setBusinessConfirmed(false);
+        playConfirmChime();
+        setCaptureModalMode(null);
+        setCaptureLicenceId(null);
+      },
+      "image/jpeg",
+      0.88
+    );
+  };
+
+  const handleCapturePersonPhoto = () => {
+    const vid = personVideoRef.current;
+    const canvas = personCanvasRef.current;
+    if (!vid || !canvas || vid.videoWidth === 0 || !applicationId || !visitId)
+      return;
+
+    canvas.width = vid.videoWidth;
+    canvas.height = vid.videoHeight;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
+    canvas.toBlob(
+      async (blob) => {
+        if (!blob) return;
+        const file = new File([blob], `interview-photo-${Date.now()}.jpg`, {
+          type: "image/jpeg",
+        });
+        setApiBusy(true);
+        setApiError(null);
+        setPersonCaptureError(null);
+        try {
+          const res = await uploadInterviewPhoto(
+            applicationId,
+            visitId,
+            draftVersion,
+            file
+          );
+          setDraftVersion(res.version);
+          setPersonPhoto(res.previewUrl ?? URL.createObjectURL(blob));
+          setBusinessConfirmed(false);
+          playConfirmChime();
+          setCaptureModalMode(null);
+        } catch (err) {
+          setPersonCaptureError(
+            err instanceof SystemApiError
+              ? err.message
+              : "Failed to upload interviewee photo."
+          );
+        } finally {
+          setApiBusy(false);
+        }
+      },
+      "image/jpeg",
+      0.88
+    );
   };
 
   const handleRecord8SecVideo = () => {
     const vid = personVideoRef.current;
     const stream = vid?.srcObject as MediaStream | null;
-    if (!stream || typeof MediaRecorder === "undefined" || isRecording) return;
+    if (isRecording) return;
+    if (typeof MediaRecorder === "undefined") {
+      setPersonCaptureError(
+        "Video recording is not supported in this browser."
+      );
+      return;
+    }
+    if (!stream || stream.getVideoTracks().every((t) => t.readyState !== "live")) {
+      setPersonCaptureError("Camera stream is not ready. Reopen and try again.");
+      return;
+    }
+    if (!applicationId || !visitId) {
+      setPersonCaptureError("Onboarding visit session is not ready.");
+      return;
+    }
 
-    const chunks: BlobPart[] = [];
-    const recorder = new MediaRecorder(stream);
+    const clearRecordTimers = () => {
+      if (recordTimersRef.current.interval) {
+        window.clearInterval(recordTimersRef.current.interval);
+      }
+      if (recordTimersRef.current.stopTimeout) {
+        window.clearTimeout(recordTimersRef.current.stopTimeout);
+      }
+      recordTimersRef.current = {};
+    };
+
+    const preferredTypes = [
+      "video/webm;codecs=vp8,opus",
+      "video/webm;codecs=vp9,opus",
+      "video/webm",
+      "video/mp4",
+    ];
+    const chosenMimeType =
+      typeof MediaRecorder.isTypeSupported === "function"
+        ? preferredTypes.find((t) => MediaRecorder.isTypeSupported(t))
+        : undefined;
+
+    let recorder: MediaRecorder;
+    try {
+      recorder = chosenMimeType
+        ? new MediaRecorder(stream, { mimeType: chosenMimeType })
+        : new MediaRecorder(stream);
+    } catch {
+      setPersonCaptureError("Unable to initialize video recorder.");
+      return;
+    }
     mediaRecorderRef.current = recorder;
 
-    recorder.ondataavailable = (ev) => {
-      if (ev.data.size > 0) chunks.push(ev.data);
-    };
+    const chunks: BlobPart[] = [];
+    let timersStarted = false;
 
-    recorder.onstop = () => {
-      const blob = new Blob(chunks, { type: "video/webm" });
-      const url = URL.createObjectURL(blob);
-      setPersonVideoUrl(url);
-      setIsRecording(false);
-      setRecordSecondsLeft(8);
-      playConfirmChime();
-      setCaptureModalMode(null);
-    };
+    const startCountdownTimers = () => {
+      if (timersStarted) return;
+      timersStarted = true;
+      let remaining = 8;
+      recordTimersRef.current.interval = window.setInterval(() => {
+        remaining -= 1;
+        setRecordSecondsLeft(Math.max(0, remaining));
+        if (remaining <= 0 && recordTimersRef.current.interval) {
+          window.clearInterval(recordTimersRef.current.interval);
+          recordTimersRef.current.interval = undefined;
+        }
+      }, 1000);
 
-    setPersonVideoUrl(null);
-    setIsRecording(true);
-    setRecordSecondsLeft(8);
-    recorder.start();
-
-    let remaining = 8;
-    const countdown = setInterval(() => {
-      remaining -= 1;
-      setRecordSecondsLeft(Math.max(0, remaining));
-      if (remaining <= 0) {
-        clearInterval(countdown);
+      // Record slightly past 8s so MediaRecorder startup latency does not trim below 6.5s
+      recordTimersRef.current.stopTimeout = window.setTimeout(() => {
         if (recorder.state !== "inactive") {
           recorder.stop();
         }
+      }, 8200);
+    };
+
+    recorder.onstart = () => {
+      startCountdownTimers();
+    };
+
+    recorder.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+    };
+
+    recorder.onerror = () => {
+      clearRecordTimers();
+      setIsRecording(false);
+      setRecordSecondsLeft(8);
+      setPersonCaptureError("Video recording failed. Please try again.");
+    };
+
+    recorder.onstop = async () => {
+      clearRecordTimers();
+      setIsRecording(false);
+      setRecordSecondsLeft(8);
+
+      const mimeType = recorder.mimeType || chosenMimeType || "video/webm";
+      const blob = new Blob(chunks, { type: mimeType });
+      if (blob.size === 0) {
+        setPersonCaptureError(
+          "No video data was recorded. Check camera access and try again."
+        );
+        return;
       }
-    }, 1000);
+
+      const ext = mimeType.includes("mp4") ? "mp4" : "webm";
+      const file = new File([blob], `interview-video-${Date.now()}.${ext}`, {
+        type: mimeType,
+      });
+      setApiBusy(true);
+      setApiError(null);
+      setPersonCaptureError(null);
+      try {
+        const res = await uploadInterviewVideo(
+          applicationId,
+          visitId,
+          draftVersion,
+          file
+        );
+        setDraftVersion(res.version);
+        setPersonVideoUrl(res.previewUrl ?? URL.createObjectURL(blob));
+        setBusinessConfirmed(false);
+        playConfirmChime();
+        setCaptureModalMode(null);
+      } catch (err) {
+        setPersonCaptureError(
+          err instanceof SystemApiError
+            ? err.message
+            : "Failed to upload 8-second video."
+        );
+      } finally {
+        setApiBusy(false);
+      }
+    };
+
+    clearRecordTimers();
+    setPersonCaptureError(null);
+    setPersonVideoUrl(null);
+    setIsRecording(true);
+    setRecordSecondsLeft(8);
+
+    try {
+      recorder.start(250);
+    } catch {
+      clearRecordTimers();
+      setIsRecording(false);
+      setRecordSecondsLeft(8);
+      setPersonCaptureError("Could not start video recording.");
+    }
   };
 
   const addLicenceRow = () => {
+    setBusinessConfirmed(false);
     setLicences((prev) => [
       ...prev,
       {
@@ -652,10 +1196,16 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
 
   const updateLicenceRow = (
     id: string,
-    patch: Partial<LicenceEntry>
+    patch: Partial<LocalLicenceRow>,
+    markDirty = true
   ) => {
+    if (markDirty) setBusinessConfirmed(false);
     setLicences((prev) =>
-      prev.map((row) => (row.id === id ? { ...row, ...patch } : row))
+      prev.map((row) =>
+        row.id === id
+          ? { ...row, ...patch, ...(markDirty && row.licenceId ? { dirty: true } : {}) }
+          : row
+      )
     );
   };
 
@@ -665,153 +1215,329 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
   ) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === "string") {
-        updateLicenceRow(id, {
-          docName: file.name,
-          docDataUrl: reader.result,
-        });
+    updateLicenceRow(id, {
+      docName: file.name,
+      docDataUrl: URL.createObjectURL(file),
+      docFile: file,
+    });
+  };
+
+  const removeLicenceRow = async (id: string) => {
+    const target = licences.find((r) => r.id === id);
+    if (target?.licenceId && applicationId && visitId) {
+      setApiBusy(true);
+      setApiError(null);
+      try {
+        const res = await deleteOnboardingLicence(
+          applicationId,
+          visitId,
+          draftVersion,
+          target.licenceId
+        );
+        setDraftVersion(res.version);
+      } catch (err) {
+        setApiError(
+          err instanceof SystemApiError
+            ? err.message
+            : "Failed to remove licence."
+        );
+        setApiBusy(false);
+        return;
+      } finally {
+        setApiBusy(false);
       }
-    };
-    reader.readAsDataURL(file);
+    }
+    setBusinessConfirmed(false);
+    setLicences((prev) =>
+      prev.length > 1 ? prev.filter((r) => r.id !== id) : prev
+    );
   };
 
-  const removeLicenceRow = (id: string) => {
-    setLicences((prev) => (prev.length > 1 ? prev.filter((r) => r.id !== id) : prev));
-  };
-
-  const handleConfirmBusiness = (e: React.FormEvent) => {
+  const handleConfirmBusiness = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!record) return;
-    const payload: BusinessDetailsRecord = {
-      legalName,
-      businessType,
-      authorisedRep,
-      productCategories,
-      businessEmail,
-      registeredAddress,
-      interviewedName,
-      interviewedRole,
-      interviewedEmail,
-      interviewedAddress,
-      interviewedPhoto: personPhoto ?? undefined,
-      interviewedVideoRecorded: Boolean(personVideoUrl),
-      licences,
-      verifiedAt: new Date().toLocaleDateString("en-GB", {
-        day: "2-digit",
-        month: "short",
-        year: "numeric",
-      }),
-    };
-    const updated = saveBusinessDetails(record.id, payload);
-    if (updated) setRecord(updated);
-    playConfirmChime();
-    setBusinessConfirmed(true);
-    setCaptureModalMode(null);
-    setSection3Expanded(false);
-    appendImmutableLog({
-      action: "CONFIRM_BUSINESS_LICENCES",
-      target: `${record.id.slice(0, 4)} ${record.id.slice(4)} · ${legalName}`,
-      summary: "Verified legal business details, interviewed person, and licences",
-      metadata: {
-        "Business Type": businessType,
-        Interviewed: `${interviewedName} (${interviewedRole})`,
-        Licences: `${licences.length} registered`,
+    if (!record || !applicationId || !visitId || apiBusy) return;
+
+    setApiBusy(true);
+    setApiError(null);
+    let currentVer = draftVersion;
+
+    try {
+      const bizRes = await saveBusinessAndInterview(
+        applicationId,
+        visitId,
+        currentVer,
+        {
+          business: {
+            legalName: legalName.trim(),
+            businessType: toApiBusinessType(businessType),
+            ownerOrAuthorisedRepresentative: authorisedRep.trim(),
+            productCategories: productCategories
+              .split(",")
+              .map((c) => c.trim())
+              .filter(Boolean),
+            officialEmail: businessEmail.trim(),
+            registeredAddress: registeredAddress.trim(),
+          },
+          interview: {
+            name: interviewedName.trim(),
+            role: interviewedRole.trim(),
+            email: interviewedEmail.trim(),
+            correspondenceAddress: interviewedAddress.trim(),
+          },
+        }
+      );
+      currentVer = bizRes.version;
+      setDraftVersion(currentVer);
+
+      for (const row of licences) {
+        if ((row.docFile || (row.licenceId && row.dirty)) && row.number.trim()) {
+          const issueDate =
+            row.expiryDate || new Date().toISOString().slice(0, 10);
+          if (!row.licenceId && row.docFile) {
+            const licRes = await addOnboardingLicence(
+              applicationId,
+              visitId,
+              currentVer,
+              {
+                type: row.type,
+                number: row.number.trim(),
+                issueDate,
+                documentCopy: row.docFile,
+              }
+            );
+            currentVer = licRes.version;
+            setDraftVersion(currentVer);
+            updateLicenceRow(
+              row.id,
+              {
+                licenceId: licRes.licence.licenceId,
+                docName: licRes.licence.documentId,
+                docDataUrl: licRes.licence.previewUrl ?? row.docDataUrl,
+                docFile: undefined,
+                dirty: false,
+              },
+              false
+            );
+          } else if (row.licenceId) {
+            const licRes = await updateOnboardingLicence(
+              applicationId,
+              visitId,
+              currentVer,
+              row.licenceId,
+              {
+                type: row.type,
+                number: row.number.trim(),
+                issueDate,
+                ...(row.docFile ? { documentCopy: row.docFile } : {}),
+              }
+            );
+            currentVer = licRes.version;
+            setDraftVersion(currentVer);
+            updateLicenceRow(
+              row.id,
+              {
+                docName: licRes.licence.documentId,
+                docDataUrl: licRes.licence.previewUrl ?? row.docDataUrl,
+                docFile: undefined,
+                dirty: false,
+              },
+              false
+            );
+          }
+        }
+      }
+
+      const confRes = await confirmBusinessSection(
+        applicationId,
+        visitId,
+        currentVer
+      );
+      setDraftVersion(confRes.version);
+      playConfirmChime();
+      setBusinessConfirmed(true);
+      setCaptureModalMode(null);
+      setSection3Expanded(false);
+    } catch (err) {
+      setApiError(
+        err instanceof SystemApiError
+          ? err.message
+          : "Failed to confirm business details."
+      );
+    } finally {
+      setApiBusy(false);
+    }
+  };
+
+  const syncSellingAndDossier = async (): Promise<{
+    ver: number;
+    sumId: string;
+    accId: string;
+    dosId: string;
+    dosUrl: string;
+  }> => {
+    if (!record || !applicationId || !visitId) {
+      throw new Error("Active onboarding session missing.");
+    }
+    let currentVer = draftVersion;
+    const { opensAt, closesAt } = parsePickupTimings(pickupTimings);
+    const cutoff = to24HourTime(orderCutoff, "17:00");
+    const contactName =
+      pickupContact.split("(")[0].trim() || record.interviewedName;
+    const phoneMatch = /\+?\d[\d\s-]{6,}/.exec(pickupContact);
+    const phone = phoneMatch
+      ? phoneMatch[0].replace(/\s+/g, "")
+      : record.primaryMobile;
+
+    const sellRes = await saveSellingSetup(applicationId, visitId, currentVer, {
+      payout: {
+        accountHolderName: accountHolder.trim(),
+        settlementCycle: toApiSettlement(settlementCycle),
+        ...(accountNumber.trim() && ifsc.trim()
+          ? {
+            bankAccountNumber: accountNumber.trim(),
+            ifsc: ifsc.trim().toUpperCase(),
+          }
+          : {}),
+      },
+      pickup: {
+        contactName,
+        phone,
+        opensAt,
+        closesAt,
+        operationalDays: toApiDays(pickupDays),
+        sameDayCutoff: cutoff,
+        packagingReadiness: toApiPackaging(packagingMode),
+        fromShop: pickupFromShop,
+        ...(pickupFromShop ? {} : { address: pickupAddress.trim() }),
+      },
+      returns: {
+        sameAsPickup: sameReturnAddress,
+        ...(sameReturnAddress ? {} : { address: returnAddress.trim() }),
       },
     });
-  };
+    currentVer = sellRes.version;
+    setDraftVersion(currentVer);
 
-  const handleOpenPrintableA4 = () => {
-    if (!record) return;
-    const resolvedPickupAddress = pickupFromShop
-      ? `${record.locality} — ${record.address}`
-      : pickupAddress;
-    const resolvedReturnAddress = sameReturnAddress
-      ? resolvedPickupAddress
-      : returnAddress;
+    const sum = await getOnboardingSummary(applicationId, visitId);
+    if (!sum.summaryId) {
+      throw new Error(
+        `Application incomplete: ${sum.missing.join(", ") || "resolve missing sections."}`
+      );
+    }
+    setSummaryId(sum.summaryId);
 
-    saveSellingDraft(record.id, {
-      accountHolder,
-      accountNumber,
-      ifsc: ifsc.toUpperCase(),
-      settlementCycle,
-      pickupFromShop,
-      pickupAddress: resolvedPickupAddress,
-      pickupContact,
-      pickupTimings,
-      pickupDays,
-      orderCutoff,
-      packagingMode,
-      returnAddress: resolvedReturnAddress,
-      termsAccepted,
-      submittedBy: `${CURRENT_EMPLOYEE.name} (${CURRENT_EMPLOYEE.id})`,
-      submittedAt: record.sellingSetup?.submittedAt || "Draft",
-    });
+    const acc = await recordMerchantAcceptance(
+      applicationId,
+      visitId,
+      currentVer,
+      sum.summaryId
+    );
+    currentVer = acc.version;
+    setDraftVersion(currentVer);
+    setAcceptanceId(acc.acceptanceId);
 
-    router.push(`/options/onboarding/${record.id}/print`);
-  };
+    const dos = await generateDossierPreview(
+      applicationId,
+      visitId,
+      sum.summaryId,
+      acc.acceptanceId
+    );
+    setDossierId(dos.dossierId);
+    setDossierPreviewUrl(dos.previewUrl);
 
-  const handleSubmitForReview = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!record || !termsAccepted) return;
-
-    const resolvedPickupAddress = pickupFromShop
-      ? `${record.locality} — ${record.address}`
-      : pickupAddress;
-    const resolvedReturnAddress = sameReturnAddress
-      ? resolvedPickupAddress
-      : returnAddress;
-
-    const now = new Date();
-    const submittedAt = `${now.toLocaleDateString("en-GB", {
-      day: "2-digit",
-      month: "short",
-      year: "numeric",
-    })} · ${now.toLocaleTimeString([], {
-      hour: "2-digit",
-      minute: "2-digit",
-    })}`;
-
-    const payload: SellingSetupRecord = {
-      accountHolder,
-      accountNumber,
-      ifsc: ifsc.toUpperCase(),
-      settlementCycle,
-      pickupFromShop,
-      pickupAddress: resolvedPickupAddress,
-      pickupContact,
-      pickupTimings,
-      pickupDays,
-      orderCutoff,
-      packagingMode,
-      returnAddress: resolvedReturnAddress,
-      termsAccepted,
-      submittedBy: `${CURRENT_EMPLOYEE.name} (${CURRENT_EMPLOYEE.id})`,
-      submittedAt,
+    return {
+      ver: currentVer,
+      sumId: sum.summaryId,
+      accId: acc.acceptanceId,
+      dosId: dos.dossierId,
+      dosUrl: dos.previewUrl,
     };
+  };
 
-    const updated = submitSellingSetup(record.id, payload);
-    if (updated) setRecord(updated);
-    playConfirmChime();
-    setSubmittedUnderReview(true);
-    setSection4Expanded(false);
-    appendImmutableLog({
-      action: "SUBMIT_FOR_REVIEW",
-      target: `${record.id.slice(0, 4)} ${record.id.slice(4)} · ${record.shopName}`,
-      summary: "Submitted complete ASR onboarding for review",
-      metadata: {
-        Status: "Under review",
-        "Payout Holder": accountHolder,
-        IFSC: ifsc.toUpperCase(),
-        "Submitted By": payload.submittedBy,
-      },
-    });
+  const handleOpenPrintableA4 = async () => {
+    if (!termsAccepted || apiBusy) {
+      setApiError("Accept the merchant terms checkbox before generating the A4 dossier.");
+      return;
+    }
+    setApiBusy(true);
+    setApiError(null);
+    try {
+      const res = await syncSellingAndDossier();
+      window.open(res.dosUrl, "_blank", "noopener,noreferrer");
+    } catch (err) {
+      setApiError(
+        err instanceof SystemApiError || err instanceof Error
+          ? err.message
+          : "Failed to generate A4 dossier."
+      );
+    } finally {
+      setApiBusy(false);
+    }
+  };
+
+  const handleSubmitForReview = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!record || !termsAccepted || !applicationId || !visitId || apiBusy) return;
+
+    setApiBusy(true);
+    setApiError(null);
+    try {
+      let currentVer = draftVersion;
+      let sumId = summaryId;
+      let accId = acceptanceId;
+      let dosId = dossierId;
+
+      if (!sumId || !accId || !dosId) {
+        const synced = await syncSellingAndDossier();
+        currentVer = synced.ver;
+        sumId = synced.sumId;
+        accId = synced.accId;
+        dosId = synced.dosId;
+      }
+
+      const sub = await submitOnboardingApplication(
+        applicationId,
+        visitId,
+        currentVer,
+        {
+          summaryId: sumId,
+          acceptanceId: accId,
+          dossierId: dosId,
+        }
+      );
+
+      setSubmissionId(sub.submissionId);
+      setRecord((prev) =>
+        prev
+          ? {
+            ...prev,
+            sellingSetup: {
+              submittedBy: sub.submittedBy,
+              submittedAt: new Date(sub.submittedAt).toLocaleString("en-IN", {
+                timeZone: "Asia/Kolkata",
+              }),
+            },
+          }
+          : prev
+      );
+      clearOnboardingVisitState(record.id);
+      playConfirmChime();
+      setSubmittedUnderReview(true);
+      setSection4Expanded(false);
+    } catch (err) {
+      setApiError(
+        err instanceof SystemApiError || err instanceof Error
+          ? err.message
+          : "Failed to submit application for review."
+      );
+    } finally {
+      setApiBusy(false);
+    }
   };
 
   const fieldInputClass = `w-full rounded-none px-3.5 py-2.5 text-sm focus:outline-none transition-colors ${isDark
-      ? "bg-black text-white placeholder:text-zinc-600 focus:bg-zinc-950"
-      : "bg-white text-black placeholder:text-zinc-400 focus:bg-zinc-50"
+    ? "bg-black text-white placeholder:text-zinc-600 focus:bg-zinc-950"
+    : "bg-white text-black placeholder:text-zinc-400 focus:bg-zinc-50"
     }`;
 
   const mapAsrHref = record
@@ -827,7 +1553,13 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
       <TopNav
         isDark={isDark}
         onToggleTheme={handleToggleTheme}
-        onOpenAuth={() => setAuthOpen(true)}
+        onOpenAuth={() => router.push("/")}
+        signedInEmployee={session?.employee ?? null}
+        tokenSecondsLeft={tokenSecondsLeft}
+        onSignOut={async () => {
+          await logoutSystemSession();
+          router.push("/");
+        }}
       />
 
       <main className="flex-1 w-full max-w-4xl mx-auto px-4 sm:px-6 md:px-10 pt-6 sm:pt-8 pb-16 sm:pb-20">
@@ -836,9 +1568,12 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
           <div>
             <Link
               href="/options"
+              onClick={() => {
+                if (visitId) void closeOnboardingVisit(visitId);
+              }}
               className={`inline-block text-xs tracking-wider uppercase mb-3 transition-colors ${isDark
-                  ? "text-zinc-500 hover:text-white"
-                  : "text-zinc-500 hover:text-black"
+                ? "text-zinc-500 hover:text-white"
+                : "text-zinc-500 hover:text-black"
                 }`}
             >
               ← Back to Options
@@ -850,16 +1585,44 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
 
           <span
             className={`rounded-full px-3.5 py-1 text-xs tabular-nums tracking-wider ${isDark
-                ? "bg-zinc-900 text-zinc-300"
-                : "bg-zinc-100 text-zinc-700"
+              ? "bg-zinc-900 text-zinc-300"
+              : "bg-zinc-100 text-zinc-700"
               }`}
           >
-            ASR {normalizeAsrId(asrId).slice(0, 4)}{" "}
-            {normalizeAsrId(asrId).slice(4)}
+            ASR {asrId.replace(/\s+/g, "")}
+            {applicationId ? ` · ${applicationId}` : ""}
           </span>
         </div>
 
-        {!record ? (
+        {apiError && (
+          <div className="mb-6 px-4 py-3 bg-red-500/10 text-red-400 text-xs">
+            {apiError}
+          </div>
+        )}
+
+        {dossierPreviewUrl && (
+          <div className="mb-6 px-4 py-3 bg-emerald-500/10 text-emerald-300 text-xs flex flex-wrap items-center justify-between gap-2">
+            <span>A4 Dossier PDF generated ({dossierId}).</span>
+            <R2UrlActions url={dossierPreviewUrl} isDark={isDark} />
+          </div>
+        )}
+
+        {submissionId && (
+          <div className="mb-6 px-4 py-3 bg-emerald-500/15 text-emerald-300 text-xs">
+            Application submitted for review! Submission ID:{" "}
+            <span className="font-mono font-semibold">{submissionId}</span> (Queue:
+            approval_pending)
+          </div>
+        )}
+
+        {loadingApp ? (
+          <div
+            className={`p-10 text-center text-sm ${isDark ? "bg-zinc-900 text-zinc-400" : "bg-zinc-100 text-zinc-500"
+              }`}
+          >
+            Loading onboarding application...
+          </div>
+        ) : !record ? (
           <div
             className={`p-10 text-center ${isDark ? "bg-zinc-900" : "bg-zinc-100"
               }`}
@@ -907,8 +1670,8 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
                   {locationConfirmed && (
                     <span
                       className={`rounded-full px-3 py-1 text-[11px] font-medium uppercase tracking-wider ${isDark
-                          ? "bg-white text-black"
-                          : "bg-black text-white"
+                        ? "bg-white text-black"
+                        : "bg-black text-white"
                         }`}
                     >
                       Confirmed
@@ -994,8 +1757,8 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
                       <Link
                         href={mapAsrHref}
                         className={`px-4 py-2 text-xs font-medium uppercase tracking-wider transition-colors ${isDark
-                            ? "bg-black text-zinc-200 hover:text-white"
-                            : "bg-white text-zinc-800 hover:text-black"
+                          ? "bg-black text-zinc-200 hover:text-white"
+                          : "bg-white text-zinc-800 hover:text-black"
                           }`}
                       >
                         {record.coordinates ? "Update Pin in Map ASR" : "Open Map ASR"}
@@ -1003,14 +1766,26 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
                     </div>
 
                     {record.coordinates && (
-                      <div className="h-[320px] overflow-hidden relative">
+                      <div className="h-[340px] overflow-hidden relative">
                         <RealtimeOsmMap
                           storeCoords={record.coordinates}
                           storeName={record.shopName}
-                          userCoords={null}
+                          userCoords={userCoords}
                           isDark={isDark}
-                          fitTrigger={0}
+                          fitTrigger={fitTrigger}
                         />
+                        {userCoords && (
+                          <button
+                            type="button"
+                            onClick={() => setFitTrigger((n) => n + 1)}
+                            className={`absolute bottom-3 left-3 z-[400] px-3 py-1.5 text-[11px] font-medium uppercase tracking-wider cursor-pointer ${isDark
+                                ? "bg-black/85 text-zinc-200 hover:text-white"
+                                : "bg-white/90 text-zinc-800 hover:text-black"
+                              }`}
+                          >
+                            Fit Route (You &rarr; Store)
+                          </button>
+                        )}
                       </div>
                     )}
                   </div>
@@ -1036,11 +1811,13 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
                         className={`p-4 space-y-3 ${isDark ? "bg-zinc-900" : "bg-zinc-100"
                           }`}
                       >
-                        <div className="flex items-center justify-between">
+                        <div className="flex items-center justify-between gap-2">
                           <span className="text-[10px] uppercase tracking-wider text-zinc-500">
                             {photo.label}
                           </span>
-                          {!photo.src && (
+                          {photo.src ? (
+                            <R2UrlActions url={photo.src} isDark={isDark} />
+                          ) : (
                             <Link
                               href={mapAsrHref}
                               className="text-[11px] uppercase tracking-wider underline underline-offset-4 opacity-75 hover:opacity-100"
@@ -1085,8 +1862,8 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
                       disabled={!record.coordinates || locationConfirmed}
                       onClick={handleConfirmLocation}
                       className={`px-7 py-3 text-xs font-semibold uppercase tracking-widest transition-colors cursor-pointer disabled:opacity-40 ${isDark
-                          ? "bg-white text-black hover:bg-zinc-200"
-                          : "bg-black text-white hover:bg-zinc-800"
+                        ? "bg-white text-black hover:bg-zinc-200"
+                        : "bg-black text-white hover:bg-zinc-800"
                         }`}
                     >
                       {locationConfirmed
@@ -1119,7 +1896,9 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
                         }`}
                     >
                       Signed Form K-1 linked (
-                      {k1Mode === "pdf" ? k1PdfName || "PDF" : "3 Pages"})
+                      {k1Mode === "pdf"
+                        ? k1PdfName || "PDF"
+                        : `${k1Pages.length} Page${k1Pages.length === 1 ? "" : "s"}`})
                     </p>
                   )}
                 </div>
@@ -1152,25 +1931,29 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
 
               {section2Expanded && (
                 <div className="mt-6 space-y-5">
-                  {record.k1Form && (
+                  {k1Confirmed && (k1Mode === "pdf" ? Boolean(k1PdfUrl) : k1Pages.length > 0) && (
                     <div
                       className={`p-3.5 text-xs flex items-center justify-between ${isDark ? "bg-black text-zinc-300" : "bg-white text-zinc-700"
                         }`}
                     >
                       <span>
-                        Existing Form K-1 copy found (filed {record.k1Form.filedAt})
+                        Form K-1 confirmed (
+                        {k1Mode === "pdf"
+                          ? k1PdfName || "PDF"
+                          : `${k1Pages.length} page photo${k1Pages.length === 1 ? "" : "s"}`}
+                        )
                       </span>
                       <span className="uppercase tracking-wider text-[10px] text-zinc-500">
-                        Review &amp; Confirm
+                        Confirmed
                       </span>
                     </div>
                   )}
 
-                  {/* Mode Switcher: 3 Page Photos vs Single PDF */}
+                  {/* Mode Switcher: Page Photos vs Single PDF */}
                   <div className="flex items-center gap-2">
                     {(
                       [
-                        { id: "photos", label: "3 Page Photos" },
+                        { id: "photos", label: "Page Photos" },
                         { id: "pdf", label: "Upload One PDF" },
                       ] as const
                     ).map((m) => (
@@ -1178,16 +1961,17 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
                         key={m.id}
                         type="button"
                         onClick={() => {
+                          if (k1Mode !== m.id) setK1Confirmed(false);
                           setK1Mode(m.id);
                           if (m.id === "pdf") setK1CamOpen(false);
                         }}
                         className={`px-4 py-2 text-xs font-medium uppercase tracking-wider transition-colors cursor-pointer ${k1Mode === m.id
-                            ? isDark
-                              ? "bg-white text-black"
-                              : "bg-black text-white"
-                            : isDark
-                              ? "bg-black text-zinc-400 hover:text-white"
-                              : "bg-white text-zinc-600 hover:text-black"
+                          ? isDark
+                            ? "bg-white text-black"
+                            : "bg-black text-white"
+                          : isDark
+                            ? "bg-black text-zinc-400 hover:text-white"
+                            : "bg-white text-zinc-600 hover:text-black"
                           }`}
                       >
                         {m.label}
@@ -1200,8 +1984,8 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
                     <div className="space-y-4">
                       <label
                         className={`block p-6 text-center cursor-pointer transition-colors ${isDark
-                            ? "bg-black hover:bg-zinc-950 text-zinc-300"
-                            : "bg-white hover:bg-zinc-50 text-zinc-700"
+                          ? "bg-black hover:bg-zinc-950 text-zinc-300"
+                          : "bg-white hover:bg-zinc-50 text-zinc-700"
                           }`}
                       >
                         <input
@@ -1214,24 +1998,17 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
                           {k1PdfName ? `Selected: ${k1PdfName}` : "Choose Form K-1 PDF"}
                         </span>
                         <span className="block text-[11px] text-zinc-500 mt-1">
-                          Single PDF containing all three signed pages
+                          Single PDF containing signed Form K-1 page(s)
                         </span>
                       </label>
 
                       {k1PdfBlobUrl && (
                         <div className="space-y-2">
-                          <div className="flex items-center justify-between text-xs">
+                          <div className="flex items-center justify-between gap-2 text-xs">
                             <span className="text-zinc-400">
                               PDF Preview ({k1PdfName})
                             </span>
-                            <a
-                              href={k1PdfBlobUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="px-3 py-1 text-[11px] uppercase tracking-wider bg-white text-black hover:bg-zinc-200 transition-colors"
-                            >
-                              Open PDF in New Tab
-                            </a>
+                            <R2UrlActions url={k1PdfBlobUrl} isDark={isDark} />
                           </div>
                           <div className="h-[420px] bg-white overflow-hidden">
                             <embed
@@ -1245,7 +2022,7 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
                     </div>
                   )}
 
-                  {/* 3-Page Photo Capture / Upload & Previews */}
+                  {/* Single Camera + Multi-Photo Upload & Previews */}
                   {k1Mode === "photos" && (
                     <div className="space-y-4">
                       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1253,19 +2030,36 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
                           className={`text-xs ${isDark ? "text-zinc-400" : "text-zinc-500"
                             }`}
                         >
-                          Capture or upload all 3 pages to verify handwritten ASR,
-                          page order, and signatures.
+                          Capture with camera or upload 1 or more Form K-1 page photos.
                         </span>
-                        <button
-                          type="button"
-                          onClick={() => setK1CamOpen((prev) => !prev)}
-                          className={`px-3.5 py-1.5 text-xs font-medium uppercase tracking-wider cursor-pointer ${isDark
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setK1CamOpen((prev) => !prev)}
+                            className={`px-3.5 py-1.5 text-xs font-medium uppercase tracking-wider cursor-pointer ${isDark
                               ? "bg-black text-zinc-200 hover:text-white"
                               : "bg-white text-zinc-800 hover:text-black"
-                            }`}
-                        >
-                          {k1CamOpen ? "Close Camera" : "Open Camera"}
-                        </button>
+                              }`}
+                          >
+                            {k1CamOpen ? "Close Camera" : "Open Camera"}
+                          </button>
+
+                          <label
+                            className={`px-3.5 py-1.5 text-xs font-semibold uppercase tracking-wider cursor-pointer ${isDark
+                              ? "bg-white text-black hover:bg-zinc-200"
+                              : "bg-black text-white hover:bg-zinc-800"
+                              }`}
+                          >
+                            Upload Photos
+                            <input
+                              type="file"
+                              multiple
+                              accept="image/jpeg,image/png,image/webp"
+                              onChange={handleK1MultiUpload}
+                              className="hidden"
+                            />
+                          </label>
+                        </div>
                       </div>
 
                       {k1CamOpen && (
@@ -1284,78 +2078,61 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
                           )}
                           <div className="absolute bottom-3 inset-x-3 flex items-center justify-between">
                             <span className="px-3 py-1 text-[11px] uppercase tracking-wider bg-black/75 text-white">
-                              Page {activeK1Page + 1} of 3
+                              Next: Page {k1Pages.length + 1}
                             </span>
                             <button
                               type="button"
-                              disabled={Boolean(k1CamError)}
+                              disabled={Boolean(k1CamError) || apiBusy}
                               onClick={handleCaptureK1Page}
                               className="px-5 py-2 text-xs font-semibold uppercase tracking-wider bg-white text-black hover:bg-zinc-200 cursor-pointer disabled:opacity-40"
                             >
-                              Capture Page {activeK1Page + 1}
+                              {apiBusy
+                                ? "Uploading..."
+                                : `Capture Page ${k1Pages.length + 1}`}
                             </button>
                           </div>
                         </div>
                       )}
 
-                      {/* 3 Page Previews */}
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                        {([0, 1, 2] as const).map((idx) => {
-                          const src = k1Pages[idx];
-                          return (
+                      {k1Pages.length === 0 ? (
+                        <div
+                          className={`p-6 text-center text-xs ${isDark
+                            ? "bg-black text-zinc-500"
+                            : "bg-white text-zinc-500"
+                            }`}
+                        >
+                          No Form K-1 photos added yet. Use Open Camera or Upload Photos above.
+                        </div>
+                      ) : (
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                          {k1Pages.map((src, idx) => (
                             <div
-                              key={idx}
+                              key={`${idx}-${src}`}
                               className={`p-3 space-y-2 ${isDark ? "bg-black" : "bg-white"
                                 }`}
                             >
-                              <div className="flex items-center justify-between text-xs">
+                              <div className="flex items-center justify-between gap-2 text-xs">
                                 <span className="font-medium">
                                   Page {idx + 1}
                                 </span>
-                                <div className="flex items-center gap-2">
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setActiveK1Page(idx);
-                                      setK1CamOpen(true);
-                                    }}
-                                    className="text-[10px] uppercase tracking-wider text-zinc-400 hover:text-white cursor-pointer"
-                                  >
-                                    Cam
-                                  </button>
-                                  <label className="text-[10px] uppercase tracking-wider text-zinc-400 hover:text-white cursor-pointer">
-                                    Upload
-                                    <input
-                                      type="file"
-                                      accept="image/*"
-                                      onChange={(e) => handleK1PageUpload(idx, e)}
-                                      className="hidden"
-                                    />
-                                  </label>
-                                </div>
+                                <R2UrlActions url={src} isDark={isDark} />
                               </div>
 
                               <div
                                 className={`aspect-[3/4] flex items-center justify-center overflow-hidden ${isDark ? "bg-zinc-900" : "bg-zinc-100"
                                   }`}
                               >
-                                {src ? (
-                                  /* eslint-disable-next-line @next/next/no-img-element */
-                                  <img
-                                    src={src}
-                                    alt={`Form K-1 Page ${idx + 1}`}
-                                    className="w-full h-full object-cover"
-                                  />
-                                ) : (
-                                  <span className="text-[11px] uppercase tracking-wider text-zinc-500">
-                                    Page {idx + 1}
-                                  </span>
-                                )}
+                                {/* eslint-disable-next-line @next/next/no-img-element */}
+                                <img
+                                  src={src}
+                                  alt={`Form K-1 Page ${idx + 1}`}
+                                  className="w-full h-full object-cover"
+                                />
                               </div>
                             </div>
-                          );
-                        })}
-                      </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -1364,19 +2141,28 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
                       className={`text-xs ${isDark ? "text-zinc-400" : "text-zinc-500"
                         }`}
                     >
-                      Check handwritten ASR, page order (1–3), and signatures.
+                      Check handwritten ASR, page order, and signatures.
                     </p>
 
                     <button
                       type="button"
-                      disabled={!k1Ready || k1Confirmed}
+                      disabled={
+                        !k1Ready ||
+                        (k1Confirmed &&
+                          (k1Mode === "pdf"
+                            ? Boolean(k1PdfUrl)
+                            : k1Pages.length > 0))
+                      }
                       onClick={handleConfirmK1}
                       className={`px-7 py-3 text-xs font-semibold uppercase tracking-widest transition-colors cursor-pointer disabled:opacity-40 ${isDark
-                          ? "bg-white text-black hover:bg-zinc-200"
-                          : "bg-black text-white hover:bg-zinc-800"
+                        ? "bg-white text-black hover:bg-zinc-200"
+                        : "bg-black text-white hover:bg-zinc-800"
                         }`}
                     >
-                      {k1Confirmed ? "K-1 Filing Confirmed" : "Confirm K-1 filing"}
+                      {k1Confirmed &&
+                        (k1Mode === "pdf" ? Boolean(k1PdfUrl) : k1Pages.length > 0)
+                        ? "K-1 Filing Confirmed"
+                        : "Confirm K-1 filing"}
                     </button>
                   </div>
                 </div>
@@ -1450,7 +2236,10 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
                           type="text"
                           required
                           value={legalName}
-                          onChange={(e) => setLegalName(e.target.value)}
+                          onChange={(e) => {
+                            setLegalName(e.target.value);
+                            setBusinessConfirmed(false);
+                          }}
                           className={fieldInputClass}
                         />
                       </div>
@@ -1461,7 +2250,10 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
                         <CustomSelect
                           value={businessType}
                           options={BUSINESS_TYPES}
-                          onChange={setBusinessType}
+                          onChange={(val) => {
+                            setBusinessType(val);
+                            setBusinessConfirmed(false);
+                          }}
                           isDark={isDark}
                         />
                       </div>
@@ -1473,7 +2265,10 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
                           type="text"
                           required
                           value={authorisedRep}
-                          onChange={(e) => setAuthorisedRep(e.target.value)}
+                          onChange={(e) => {
+                            setAuthorisedRep(e.target.value);
+                            setBusinessConfirmed(false);
+                          }}
                           className={fieldInputClass}
                         />
                       </div>
@@ -1485,7 +2280,10 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
                           type="text"
                           required
                           value={productCategories}
-                          onChange={(e) => setProductCategories(e.target.value)}
+                          onChange={(e) => {
+                            setProductCategories(e.target.value);
+                            setBusinessConfirmed(false);
+                          }}
                           className={fieldInputClass}
                         />
                       </div>
@@ -1497,7 +2295,10 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
                           type="email"
                           required
                           value={businessEmail}
-                          onChange={(e) => setBusinessEmail(e.target.value)}
+                          onChange={(e) => {
+                            setBusinessEmail(e.target.value);
+                            setBusinessConfirmed(false);
+                          }}
                           className={fieldInputClass}
                         />
                       </div>
@@ -1509,7 +2310,10 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
                           type="text"
                           required
                           value={registeredAddress}
-                          onChange={(e) => setRegisteredAddress(e.target.value)}
+                          onChange={(e) => {
+                            setRegisteredAddress(e.target.value);
+                            setBusinessConfirmed(false);
+                          }}
                           className={fieldInputClass}
                         />
                       </div>
@@ -1533,7 +2337,10 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
                           type="text"
                           required
                           value={interviewedName}
-                          onChange={(e) => setInterviewedName(e.target.value)}
+                          onChange={(e) => {
+                            setInterviewedName(e.target.value);
+                            setBusinessConfirmed(false);
+                          }}
                           className={fieldInputClass}
                         />
                       </div>
@@ -1545,7 +2352,10 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
                           type="text"
                           required
                           value={interviewedRole}
-                          onChange={(e) => setInterviewedRole(e.target.value)}
+                          onChange={(e) => {
+                            setInterviewedRole(e.target.value);
+                            setBusinessConfirmed(false);
+                          }}
                           className={fieldInputClass}
                         />
                       </div>
@@ -1557,7 +2367,10 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
                           type="email"
                           required
                           value={interviewedEmail}
-                          onChange={(e) => setInterviewedEmail(e.target.value)}
+                          onChange={(e) => {
+                            setInterviewedEmail(e.target.value);
+                            setBusinessConfirmed(false);
+                          }}
                           className={fieldInputClass}
                         />
                       </div>
@@ -1569,7 +2382,10 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
                           type="text"
                           required
                           value={interviewedAddress}
-                          onChange={(e) => setInterviewedAddress(e.target.value)}
+                          onChange={(e) => {
+                            setInterviewedAddress(e.target.value);
+                            setBusinessConfirmed(false);
+                          }}
                           className={fieldInputClass}
                         />
                       </div>
@@ -1582,18 +2398,24 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
                         className={`p-3.5 flex flex-col justify-between gap-3 ${isDark ? "bg-black" : "bg-white"
                           }`}
                       >
-                        <div className="flex items-center justify-between">
+                        <div className="flex items-center justify-between gap-2">
                           <span className="text-[10px] uppercase tracking-wider text-zinc-500">
                             Live Photo
                           </span>
                           {personPhoto && (
-                            <button
-                              type="button"
-                              onClick={() => setPersonPhoto(null)}
-                              className="text-[10px] uppercase tracking-wider text-zinc-400 hover:text-white cursor-pointer"
-                            >
-                              Clear
-                            </button>
+                            <div className="flex items-center gap-2">
+                              <R2UrlActions url={personPhoto} isDark={isDark} />
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setPersonPhoto(null);
+                                  setBusinessConfirmed(false);
+                                }}
+                                className="text-[10px] uppercase tracking-wider text-zinc-400 hover:text-white cursor-pointer"
+                              >
+                                Clear
+                              </button>
+                            </div>
                           )}
                         </div>
                         <div
@@ -1617,8 +2439,8 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
                           type="button"
                           onClick={() => setCaptureModalMode("photo")}
                           className={`w-full py-2 text-xs font-semibold uppercase tracking-wider transition-colors cursor-pointer ${isDark
-                              ? "bg-white text-black hover:bg-zinc-200"
-                              : "bg-black text-white hover:bg-zinc-800"
+                            ? "bg-white text-black hover:bg-zinc-200"
+                            : "bg-black text-white hover:bg-zinc-800"
                             }`}
                         >
                           {personPhoto ? "Retake Photo" : "Capture Photo"}
@@ -1630,18 +2452,24 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
                         className={`p-3.5 flex flex-col justify-between gap-3 ${isDark ? "bg-black" : "bg-white"
                           }`}
                       >
-                        <div className="flex items-center justify-between">
+                        <div className="flex items-center justify-between gap-2">
                           <span className="text-[10px] uppercase tracking-wider text-zinc-500">
                             8s Live Video
                           </span>
                           {personVideoUrl && (
-                            <button
-                              type="button"
-                              onClick={() => setPersonVideoUrl(null)}
-                              className="text-[10px] uppercase tracking-wider text-zinc-400 hover:text-white cursor-pointer"
-                            >
-                              Clear
-                            </button>
+                            <div className="flex items-center gap-2">
+                              <R2UrlActions url={personVideoUrl} isDark={isDark} />
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setPersonVideoUrl(null);
+                                  setBusinessConfirmed(false);
+                                }}
+                                className="text-[10px] uppercase tracking-wider text-zinc-400 hover:text-white cursor-pointer"
+                              >
+                                Clear
+                              </button>
+                            </div>
                           )}
                         </div>
                         <div
@@ -1664,8 +2492,8 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
                           type="button"
                           onClick={() => setCaptureModalMode("video")}
                           className={`w-full py-2 text-xs font-semibold uppercase tracking-wider transition-colors cursor-pointer ${isDark
-                              ? "bg-white text-black hover:bg-zinc-200"
-                              : "bg-black text-white hover:bg-zinc-800"
+                            ? "bg-white text-black hover:bg-zinc-200"
+                            : "bg-black text-white hover:bg-zinc-800"
                             }`}
                         >
                           {personVideoUrl ? "Re-record 8s Video" : "8s Video"}
@@ -1684,8 +2512,8 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
                         type="button"
                         onClick={addLicenceRow}
                         className={`px-3.5 py-1.5 text-xs font-medium uppercase tracking-wider cursor-pointer ${isDark
-                            ? "bg-black text-zinc-200 hover:text-white"
-                            : "bg-white text-zinc-800 hover:text-black"
+                          ? "bg-black text-zinc-200 hover:text-white"
+                          : "bg-white text-zinc-800 hover:text-black"
                           }`}
                       >
                         + Add Licence
@@ -1751,27 +2579,43 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
                           </div>
 
                           <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                            <label
-                              className={`px-3.5 py-2 text-[11px] uppercase tracking-wider cursor-pointer ${isDark
+                            <div className="flex flex-wrap items-center gap-2">
+                              <label
+                                className={`px-3.5 py-2 text-[11px] uppercase tracking-wider cursor-pointer ${isDark
                                   ? "bg-zinc-900 text-zinc-300 hover:text-white"
                                   : "bg-zinc-100 text-zinc-700 hover:text-black"
-                                }`}
-                            >
-                              {lic.docName
-                                ? `Document: ${lic.docName}`
-                                : "Upload Document Copy"}
-                              <input
-                                type="file"
-                                accept="image/*,application/pdf"
-                                onChange={(e) => handleLicenceDocUpload(lic.id, e)}
-                                className="hidden"
-                              />
-                            </label>
+                                  }`}
+                              >
+                                {lic.docName
+                                  ? `Document: ${lic.docName}`
+                                  : "Upload Document Copy"}
+                                <input
+                                  type="file"
+                                  accept="image/*,application/pdf"
+                                  onChange={(e) => handleLicenceDocUpload(lic.id, e)}
+                                  className="hidden"
+                                />
+                              </label>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setCaptureLicenceId(lic.id);
+                                  setCaptureModalMode("licence");
+                                }}
+                                className={`px-3.5 py-2 text-[11px] uppercase tracking-wider transition-colors cursor-pointer ${isDark
+                                  ? "bg-zinc-900 text-zinc-300 hover:text-white"
+                                  : "bg-zinc-100 text-zinc-700 hover:text-black"
+                                  }`}
+                              >
+                                Capture Photo
+                              </button>
+                            </div>
                             {lic.docDataUrl && (
-                              <div className="flex items-center gap-3">
+                              <div className="flex flex-wrap items-center gap-3">
                                 <span className="text-[11px] text-zinc-400">
                                   Copy attached
                                 </span>
+                                <R2UrlActions url={lic.docDataUrl} isDark={isDark} />
                                 <button
                                   type="button"
                                   onClick={() =>
@@ -1781,8 +2625,8 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
                                     })
                                   }
                                   className={`px-2.5 py-1 text-[11px] uppercase tracking-wider transition-colors cursor-pointer ${isDark
-                                      ? "bg-zinc-900 text-zinc-400 hover:text-white"
-                                      : "bg-zinc-100 text-zinc-600 hover:text-black"
+                                    ? "bg-zinc-900 text-zinc-400 hover:text-white"
+                                    : "bg-zinc-100 text-zinc-600 hover:text-black"
                                     }`}
                                 >
                                   Remove File
@@ -1807,8 +2651,8 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
                       type="submit"
                       disabled={businessConfirmed}
                       className={`px-7 py-3 text-xs font-semibold uppercase tracking-widest transition-colors cursor-pointer disabled:opacity-40 ${isDark
-                          ? "bg-white text-black hover:bg-zinc-200"
-                          : "bg-black text-white hover:bg-zinc-800"
+                        ? "bg-white text-black hover:bg-zinc-200"
+                        : "bg-black text-white hover:bg-zinc-800"
                         }`}
                     >
                       {businessConfirmed
@@ -1963,12 +2807,12 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
                             type="button"
                             onClick={() => setPickupFromShop(opt.val)}
                             className={`px-4 py-1.5 text-xs font-medium uppercase tracking-wider transition-colors cursor-pointer ${pickupFromShop === opt.val
-                                ? isDark
-                                  ? "bg-white text-black"
-                                  : "bg-black text-white"
-                                : isDark
-                                  ? "bg-zinc-900 text-zinc-400 hover:text-white"
-                                  : "bg-zinc-100 text-zinc-600 hover:text-black"
+                              ? isDark
+                                ? "bg-white text-black"
+                                : "bg-black text-white"
+                              : isDark
+                                ? "bg-zinc-900 text-zinc-400 hover:text-white"
+                                : "bg-zinc-100 text-zinc-600 hover:text-black"
                               }`}
                           >
                             {opt.label}
@@ -1980,8 +2824,8 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
                     {pickupFromShop ? (
                       <div
                         className={`p-3.5 text-xs ${isDark
-                            ? "bg-black/60 text-zinc-300"
-                            : "bg-white text-zinc-700"
+                          ? "bg-black/60 text-zinc-300"
+                          : "bg-white text-zinc-700"
                           }`}
                       >
                         <span className="block text-[10px] uppercase tracking-wider text-zinc-500 mb-0.5">
@@ -2083,8 +2927,8 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
                         {sameReturnAddress ? (
                           <div
                             className={`px-3.5 py-2.5 text-sm truncate ${isDark
-                                ? "bg-black/60 text-zinc-400"
-                                : "bg-white text-zinc-500"
+                              ? "bg-black/60 text-zinc-400"
+                              : "bg-white text-zinc-500"
                               }`}
                           >
                             {pickupFromShop
@@ -2184,8 +3028,8 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
                         type="button"
                         onClick={handleOpenPrintableA4}
                         className={`px-5 py-3 text-xs font-medium uppercase tracking-wider transition-colors cursor-pointer ${isDark
-                            ? "bg-black text-zinc-200 hover:text-white"
-                            : "bg-white text-zinc-800 hover:text-black"
+                          ? "bg-black text-zinc-200 hover:text-white"
+                          : "bg-white text-zinc-800 hover:text-black"
                           }`}
                       >
                         Preview &amp; Print A4 Form
@@ -2195,8 +3039,8 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
                         type="submit"
                         disabled={!termsAccepted || submittedUnderReview}
                         className={`px-7 py-3 text-xs font-semibold uppercase tracking-widest transition-colors cursor-pointer disabled:opacity-40 ${isDark
-                            ? "bg-white text-black hover:bg-zinc-200"
-                            : "bg-black text-white hover:bg-zinc-800"
+                          ? "bg-white text-black hover:bg-zinc-200"
+                          : "bg-black text-white hover:bg-zinc-800"
                           }`}
                       >
                         {submittedUnderReview
@@ -2232,7 +3076,9 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
               <span className="text-xs font-medium uppercase tracking-wider text-zinc-300">
                 {captureModalMode === "photo"
                   ? "Live Photo Capture"
-                  : "8-Second Live Video"}
+                  : captureModalMode === "licence"
+                    ? "Licence Document Capture"
+                    : "8-Second Live Video"}
               </span>
               {!isRecording && (
                 <button
@@ -2251,11 +3097,12 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
                 ref={personVideoRef}
                 playsInline
                 muted
-                className="w-full h-full object-cover scale-x-[-1]"
+                className={`w-full h-full object-cover ${captureModalMode === "licence" ? "" : "scale-x-[-1]"
+                  }`}
               />
               <canvas ref={personCanvasRef} className="hidden" />
 
-              {!personCamError && (
+              {!personCamError && captureModalMode !== "licence" && (
                 <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-between p-4">
                   <div className="px-3.5 py-1.5 rounded-full bg-black/65 backdrop-blur-sm text-xs text-white/95 inline-flex items-center gap-2">
                     {isRecording ? (
@@ -2297,6 +3144,12 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
               )}
             </div>
 
+            {personCaptureError && (
+              <div className="px-4 py-2 bg-red-950/90 border-t border-red-800/70 text-xs text-red-200">
+                {personCaptureError}
+              </div>
+            )}
+
             {/* Bottom Action Bar */}
             <div className="p-4 bg-zinc-950 flex items-center justify-between gap-3">
               <span className="text-xs text-zinc-400 tabular-nums">
@@ -2304,14 +3157,25 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
                   ? `Recording… ${recordSecondsLeft}s remaining`
                   : captureModalMode === "photo"
                     ? "Center your face and tap Capture Photo"
-                    : "Tap Start 8s Video when ready"}
+                    : captureModalMode === "licence"
+                      ? "Frame the licence document clearly and tap Capture Photo"
+                      : "Tap Start 8s Video when ready"}
               </span>
 
               {captureModalMode === "photo" ? (
                 <button
                   type="button"
-                  disabled={Boolean(personCamError)}
+                  disabled={Boolean(personCamError) || apiBusy}
                   onClick={handleCapturePersonPhoto}
+                  className="px-6 py-2.5 text-xs font-semibold uppercase tracking-wider bg-white text-black hover:bg-zinc-200 cursor-pointer disabled:opacity-40"
+                >
+                  {apiBusy ? "Uploading..." : "Capture Photo"}
+                </button>
+              ) : captureModalMode === "licence" ? (
+                <button
+                  type="button"
+                  disabled={Boolean(personCamError)}
+                  onClick={handleCaptureLicencePhoto}
                   className="px-6 py-2.5 text-xs font-semibold uppercase tracking-wider bg-white text-black hover:bg-zinc-200 cursor-pointer disabled:opacity-40"
                 >
                   Capture Photo
@@ -2319,19 +3183,21 @@ export function OnboardingAsrClient({ asrId }: { asrId: string }) {
               ) : (
                 <button
                   type="button"
-                  disabled={Boolean(personCamError) || isRecording}
+                  disabled={Boolean(personCamError) || isRecording || apiBusy}
                   onClick={handleRecord8SecVideo}
                   className="px-6 py-2.5 text-xs font-semibold uppercase tracking-wider bg-white text-black hover:bg-zinc-200 cursor-pointer disabled:opacity-40"
                 >
-                  {isRecording ? `Recording (${recordSecondsLeft}s)` : "Start 8s Video"}
+                  {isRecording
+                    ? `Recording (${recordSecondsLeft}s)`
+                    : apiBusy
+                      ? "Uploading..."
+                      : "Start 8s Video"}
                 </button>
               )}
             </div>
           </div>
         </div>
       )}
-
-      <QrScannerModal open={authOpen} onClose={() => setAuthOpen(false)} />
     </div>
   );
 }

@@ -2,16 +2,37 @@
 
 import React, { useState, useEffect } from "react";
 import Link from "next/link";
-import { useSearchParams } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { TopNav } from "./TopNav";
-import { QrScannerModal } from "./QrScannerModal";
 import { RealtimeOsmMap } from "./RealtimeOsmMap";
 import {
-  AsrRecord,
-  SAMPLE_ASR_RECORDS,
-  getAllAsrRecords,
-  normalizeAsrId,
-} from "../lib/asrStore";
+  getAccessTokenRemainingSeconds,
+  getSystemSession,
+  logoutSystemSession,
+  refreshSystemSession,
+  SystemApiError,
+  systemFetch,
+  type SystemAuthSession,
+} from "../lib/systemAuth";
+
+interface LocationRecord {
+  asrId: string;
+  storeName: string;
+  latitude: number;
+  longitude: number;
+  locality: string;
+  address: string;
+  mappedAt: string;
+  mappedBy: string;
+}
+
+interface ContactInfo {
+  primaryMobile: string;
+  interviewedPerson: {
+    name: string;
+    role: string;
+  };
+}
 
 interface FeedEvent {
   id: string;
@@ -64,12 +85,20 @@ function formatTimeNow(): string {
 }
 
 export function GeoCoordinatesClient() {
+  const router = useRouter();
   const searchParams = useSearchParams();
-  const idParam = searchParams.get("id") || "";
+  const idParam = (searchParams.get("id") || "").replace(/\s+/g, "");
 
   const [isDark, setIsDark] = useState(true);
-  const [authOpen, setAuthOpen] = useState(false);
-  const [record, setRecord] = useState<AsrRecord | null>(null);
+  const [session, setSession] = useState<SystemAuthSession | null>(null);
+  const [tokenSecondsLeft, setTokenSecondsLeft] = useState<number | null>(null);
+
+  const [locationData, setLocationData] = useState<LocationRecord | null>(null);
+  const [contact, setContact] = useState<ContactInfo | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [errorCode, setErrorCode] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
   const [userCoords, setUserCoords] = useState<{
     lat: number;
     lng: number;
@@ -80,7 +109,6 @@ export function GeoCoordinatesClient() {
   >("locating");
   const [fitTrigger, setFitTrigger] = useState(0);
   const [feed, setFeed] = useState<FeedEvent[]>([]);
-  const [demoRouteActive, setDemoRouteActive] = useState(false);
 
   useEffect(() => {
     const saved = window.localStorage.getItem("ample-theme");
@@ -88,40 +116,84 @@ export function GeoCoordinatesClient() {
       // eslint-disable-next-line react-hooks/set-state-in-effect
       setIsDark(false);
     }
-    const all = getAllAsrRecords();
-    const target = normalizeAsrId(idParam);
-    const found = target
-      ? all.find((r) => normalizeAsrId(r.id) === target)
-      : all.find((r) => Boolean(r.coordinates)) ?? SAMPLE_ASR_RECORDS[0];
-    setRecord(found ?? null);
 
-    if (found?.coordinates) {
-      setFeed([
-        {
-          id: "init-map",
-          time: formatTimeNow(),
-          message: `OpenStreetMap locked on ${found.shopName}`,
-        },
-      ]);
+    const current = getSystemSession();
+    if (!current) {
+      router.push("/");
+      return;
     }
-  }, [idParam]);
+    setSession(current);
+    setTokenSecondsLeft(getAccessTokenRemainingSeconds(current));
 
-  // Real-time GPS tracking via Geolocation watchPosition
+    if (!/^\d{5}$/.test(idParam)) {
+      setLoading(false);
+      setErrorMsg("Select a valid 5-digit ASR ID from Find Location.");
+      return;
+    }
+
+    Promise.all([
+      systemFetch<LocationRecord>(`/asrs/${idParam}/location`),
+      systemFetch<ContactInfo>(`/asrs/${idParam}/contact`).catch(() => null),
+    ])
+      .then(([loc, cont]) => {
+        setLocationData(loc);
+        setContact(cont);
+        setFeed([
+          {
+            id: "init-map",
+            time: formatTimeNow(),
+            message: `OpenStreetMap locked on ${loc.storeName}`,
+          },
+        ]);
+      })
+      .catch((err) => {
+        if (err instanceof SystemApiError) {
+          setErrorCode(err.code);
+          setErrorMsg(err.message);
+        } else {
+          setErrorMsg("Failed to load ASR location.");
+        }
+      })
+      .finally(() => setLoading(false));
+  }, [idParam, router]);
+
   useEffect(() => {
-    if (!record?.coordinates) return;
+    if (!session) return;
+    let refreshing = false;
+    const interval = window.setInterval(async () => {
+      const latest = getSystemSession();
+      if (!latest) return;
+      const remaining = getAccessTokenRemainingSeconds(latest);
+      setTokenSecondsLeft(remaining);
+      if (remaining !== null && remaining <= 15 && !refreshing) {
+        refreshing = true;
+        const refreshed = await refreshSystemSession();
+        if (refreshed) {
+          setSession(refreshed);
+          setTokenSecondsLeft(getAccessTokenRemainingSeconds(refreshed));
+        } else {
+          router.push("/");
+        }
+        refreshing = false;
+      }
+    }, 1000);
+    return () => window.clearInterval(interval);
+  }, [session, router]);
+
+  useEffect(() => {
+    if (!locationData) return;
     if (!navigator.geolocation) {
       // eslint-disable-next-line react-hooks/set-state-in-effect
       setGeoStatus("unavailable");
       return;
     }
 
-    const storeLat = record.coordinates.lat;
-    const storeLng = record.coordinates.lng;
+    const storeLat = locationData.latitude;
+    const storeLng = locationData.longitude;
     let lastLoggedAt = 0;
 
     const watchId = navigator.geolocation.watchPosition(
       (pos) => {
-        if (demoRouteActive) return;
         const next = {
           lat: pos.coords.latitude,
           lng: pos.coords.longitude,
@@ -151,14 +223,6 @@ export function GeoCoordinatesClient() {
       },
       () => {
         setGeoStatus("unavailable");
-        setFeed((prev) => [
-          {
-            id: `err-${Date.now()}`,
-            time: formatTimeNow(),
-            message: "Browser location permission denied or unavailable",
-          },
-          ...prev.slice(0, 5),
-        ]);
       },
       {
         enableHighAccuracy: true,
@@ -167,42 +231,8 @@ export function GeoCoordinatesClient() {
       }
     );
 
-    return () => {
-      navigator.geolocation.clearWatch(watchId);
-    };
-  }, [record, demoRouteActive]);
-
-  const handleTrySalbariToRupahi = () => {
-    const salbari = { lat: 26.6013, lng: 91.5161, accuracy: 12 };
-    const rupahiRecord =
-      getAllAsrRecords().find((r) => r.id === "73P92A14") ??
-      SAMPLE_ASR_RECORDS[1];
-    setDemoRouteActive(true);
-    setRecord(rupahiRecord);
-    setUserCoords(salbari);
-    setGeoStatus("live");
-    setFitTrigger((n) => n + 1);
-    const dist = haversineKm(
-      salbari.lat,
-      salbari.lng,
-      rupahiRecord.coordinates!.lat,
-      rupahiRecord.coordinates!.lng
-    );
-    const brng = getBearing(
-      salbari.lat,
-      salbari.lng,
-      rupahiRecord.coordinates!.lat,
-      rupahiRecord.coordinates!.lng
-    );
-    setFeed((prev) => [
-      {
-        id: `salbari-${Date.now()}`,
-        time: formatTimeNow(),
-        message: `Salbari Bazaar → Rupahi: ${dist.toFixed(2)} km ${brng}`,
-      },
-      ...prev.slice(0, 5),
-    ]);
-  };
+    return () => navigator.geolocation.clearWatch(watchId);
+  }, [locationData]);
 
   const handleToggleTheme = () => {
     setIsDark((prev) => {
@@ -212,12 +242,20 @@ export function GeoCoordinatesClient() {
     });
   };
 
-  const coords = record?.coordinates;
+  const coords = locationData
+    ? {
+        lat: locationData.latitude,
+        lng: locationData.longitude,
+        zone: locationData.locality,
+      }
+    : null;
+
   const googleMapsDirectionsUrl = coords
     ? userCoords
       ? `https://www.google.com/maps/dir/?api=1&origin=${userCoords.lat.toFixed(6)},${userCoords.lng.toFixed(6)}&destination=${coords.lat.toFixed(6)},${coords.lng.toFixed(6)}&travelmode=driving`
       : `https://www.google.com/maps/dir/?api=1&destination=${coords.lat.toFixed(6)},${coords.lng.toFixed(6)}&travelmode=driving`
     : "#";
+
   const distanceKm =
     coords && userCoords
       ? haversineKm(userCoords.lat, userCoords.lng, coords.lat, coords.lng)
@@ -237,11 +275,16 @@ export function GeoCoordinatesClient() {
       <TopNav
         isDark={isDark}
         onToggleTheme={handleToggleTheme}
-        onOpenAuth={() => setAuthOpen(true)}
+        onOpenAuth={() => router.push("/")}
+        signedInEmployee={session?.employee ?? null}
+        tokenSecondsLeft={tokenSecondsLeft}
+        onSignOut={async () => {
+          await logoutSystemSession();
+          router.push("/");
+        }}
       />
 
       <main className="flex-1 w-full px-4 sm:px-6 md:px-10 pt-6 pb-16">
-        {/* Top Bar */}
         <div className="mb-6 flex flex-wrap items-end justify-between gap-4">
           <div>
             <Link
@@ -259,7 +302,7 @@ export function GeoCoordinatesClient() {
             </h1>
           </div>
 
-          {record && coords && (
+          {locationData && coords && (
             <div className="flex flex-wrap items-center gap-2">
               {distanceKm !== null && (
                 <span className="rounded-full px-3.5 py-1 text-xs font-medium bg-blue-500/15 text-blue-400 tabular-nums">
@@ -288,48 +331,55 @@ export function GeoCoordinatesClient() {
                     : "bg-black text-white hover:bg-zinc-800"
                 }`}
               >
-                <svg viewBox="0 0 16 16" fill="none" className="w-3.5 h-3.5">
-                  <path
-                    d="M14 2L7.5 14L6 8.5L0.5 7L14 2Z"
-                    stroke="currentColor"
-                    strokeWidth="1.4"
-                    strokeLinejoin="round"
-                  />
-                </svg>
                 <span>Google Maps Directions</span>
               </a>
             </div>
           )}
         </div>
 
-        {!record || !coords ? (
+        {loading ? (
+          <div
+            className={`p-10 text-center text-sm ${
+              isDark ? "bg-zinc-900 text-zinc-400" : "bg-zinc-100 text-zinc-500"
+            }`}
+          >
+            Loading store coordinates...
+          </div>
+        ) : !locationData || !coords ? (
           <div
             className={`p-10 text-center ${
               isDark ? "bg-zinc-900" : "bg-zinc-100"
             }`}
           >
             <p className="text-base font-medium">
-              No mapped location found for this ASR ID
+              {errorMsg ?? "No mapped location found for this ASR ID"}
             </p>
-            <p
-              className={`mt-1.5 text-xs ${
-                isDark ? "text-zinc-400" : "text-zinc-500"
-              }`}
-            >
-              Return to Options and enter an ASR ID with mapped coordinates.
-            </p>
-            <Link
-              href="/options"
-              className={`inline-block mt-5 px-5 py-2.5 text-xs font-medium uppercase tracking-wider ${
-                isDark ? "bg-white text-black" : "bg-black text-white"
-              }`}
-            >
-              Back to Options
-            </Link>
+            <div className="flex flex-wrap items-center justify-center gap-3 mt-5">
+              {errorCode === "LOCATION_NOT_MAPPED" && idParam && (
+                <Link
+                  href={`/options/map_asr?id=${idParam}`}
+                  className={`px-5 py-2.5 text-xs font-semibold uppercase tracking-wider ${
+                    isDark ? "bg-white text-black" : "bg-black text-white"
+                  }`}
+                >
+                  Map ASR {idParam} &rarr;
+                </Link>
+              )}
+              <Link
+                href="/options"
+                className={`px-5 py-2.5 text-xs font-medium uppercase tracking-wider ${
+                  isDark
+                    ? "bg-black text-zinc-300 hover:text-white"
+                    : "bg-white text-zinc-700 hover:text-black"
+                }`}
+              >
+                Back to Options
+              </Link>
+            </div>
           </div>
         ) : (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
-            {/* Left: Open-Source Real-Time OpenStreetMap (Leaflet) */}
+            {/* Left: OpenStreetMap */}
             <div
               className={`lg:col-span-8 relative min-h-[340px] sm:min-h-[440px] lg:min-h-[560px] overflow-hidden ${
                 isDark ? "bg-zinc-950" : "bg-zinc-100"
@@ -337,13 +387,12 @@ export function GeoCoordinatesClient() {
             >
               <RealtimeOsmMap
                 storeCoords={coords}
-                storeName={record.shopName}
+                storeName={locationData.storeName}
                 userCoords={userCoords}
                 isDark={isDark}
                 fitTrigger={fitTrigger}
               />
 
-              {/* Top-left Live Status Badge */}
               <div className="pointer-events-none absolute top-3 left-3 z-[400] flex items-center gap-2">
                 <span
                   className={`px-3 py-1.5 text-[11px] uppercase tracking-wider inline-flex items-center gap-2 ${
@@ -369,35 +418,18 @@ export function GeoCoordinatesClient() {
                 </span>
               </div>
 
-              {/* Bottom Controls Overlay */}
               <div className="pointer-events-none absolute bottom-3 inset-x-3 z-[400] flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setFitTrigger((n) => n + 1)}
-                    className={`pointer-events-auto px-3.5 py-1.5 text-[11px] font-medium uppercase tracking-wider transition-colors cursor-pointer ${
-                      isDark
-                        ? "bg-black/85 text-zinc-200 hover:text-white"
-                        : "bg-white/90 text-zinc-800 hover:text-black"
-                    }`}
-                  >
-                    {userCoords ? "Fit Both Locations" : "Center Store"}
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={handleTrySalbariToRupahi}
-                    className={`pointer-events-auto px-3.5 py-1.5 text-[11px] font-medium uppercase tracking-wider transition-colors cursor-pointer ${
-                      demoRouteActive
-                        ? "bg-blue-600 text-white"
-                        : isDark
-                          ? "bg-black/85 text-zinc-200 hover:text-white"
-                          : "bg-white/90 text-zinc-800 hover:text-black"
-                    }`}
-                  >
-                    Salbari → Rupahi
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => setFitTrigger((n) => n + 1)}
+                  className={`pointer-events-auto px-3.5 py-1.5 text-[11px] font-medium uppercase tracking-wider transition-colors cursor-pointer ${
+                    isDark
+                      ? "bg-black/85 text-zinc-200 hover:text-white"
+                      : "bg-white/90 text-zinc-800 hover:text-black"
+                  }`}
+                >
+                  {userCoords ? "Fit Both Locations" : "Center Store"}
+                </button>
 
                 <a
                   href={googleMapsDirectionsUrl}
@@ -409,70 +441,44 @@ export function GeoCoordinatesClient() {
                       : "bg-black text-white hover:bg-zinc-800"
                   }`}
                 >
-                  <svg viewBox="0 0 16 16" fill="none" className="w-3.5 h-3.5">
-                    <path
-                      d="M14 2L7.5 14L6 8.5L0.5 7L14 2Z"
-                      stroke="currentColor"
-                      strokeWidth="1.4"
-                      strokeLinejoin="round"
-                    />
-                  </svg>
                   <span>Google Maps Directions</span>
                 </a>
               </div>
             </div>
 
-            {/* Right: Store Profile + Real-Time Feed */}
+            {/* Right: Store Profile + Feed */}
             <aside
               className={`lg:col-span-4 p-4 sm:p-6 flex flex-col justify-between gap-5 ${
                 isDark ? "bg-zinc-900" : "bg-zinc-100"
               }`}
             >
               <div className="space-y-4">
-                {/* Profile Header */}
                 <div className="flex items-center gap-4">
                   <div
                     className={`w-13 h-13 rounded-full flex items-center justify-center text-base font-semibold shrink-0 ${
                       isDark ? "bg-black text-white" : "bg-white text-black"
                     }`}
                   >
-                    {record.shopName
+                    {locationData.storeName
                       .split(" ")
                       .slice(0, 2)
                       .map((w) => w[0]?.toUpperCase() || "")
                       .join("")}
                   </div>
                   <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <h2 className="text-lg font-medium tracking-tight truncate">
-                        {record.shopName}
-                      </h2>
-                      <span
-                        title="Verified Seller"
-                        className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-blue-500 text-white shrink-0"
-                      >
-                        <svg viewBox="0 0 12 12" fill="none" className="w-2.5 h-2.5">
-                          <path
-                            d="M2.5 6.2L4.8 8.5L9.5 3.8"
-                            stroke="currentColor"
-                            strokeWidth="1.6"
-                            strokeLinecap="round"
-                            strokeLinejoin="round"
-                          />
-                        </svg>
-                      </span>
-                    </div>
+                    <h2 className="text-lg font-medium tracking-tight truncate">
+                      {locationData.storeName}
+                    </h2>
                     <p
                       className={`text-xs tabular-nums tracking-wider mt-0.5 ${
                         isDark ? "text-zinc-400" : "text-zinc-500"
                       }`}
                     >
-                      {record.id.slice(0, 4)} {record.id.slice(4)}
+                      {locationData.asrId} · Mapped by {locationData.mappedBy}
                     </p>
                   </div>
                 </div>
 
-                {/* Live Distance Summary */}
                 <div
                   className={`p-3.5 flex items-center justify-between ${
                     isDark ? "bg-black" : "bg-white"
@@ -492,40 +498,30 @@ export function GeoCoordinatesClient() {
                           : "Enable GPS"}
                     </span>
                   </div>
-                  {distanceKm !== null && (
-                    <span
-                      className={`rounded-full px-2.5 py-1 text-[11px] tabular-nums ${
-                        isDark
-                          ? "bg-zinc-900 text-zinc-300"
-                          : "bg-zinc-100 text-zinc-700"
-                      }`}
-                    >
-                      ~{Math.max(1, Math.round((distanceKm / 25) * 60))} min
-                    </span>
-                  )}
                 </div>
 
-                {/* Store Details */}
                 <div className="space-y-2.5 text-xs">
                   <div>
                     <span className="block text-[10px] uppercase tracking-wider text-zinc-500 mb-0.5">
                       Address
                     </span>
                     <p className={isDark ? "text-zinc-200" : "text-zinc-800"}>
-                      {record.address}
+                      {locationData.locality} — {locationData.address}
                     </p>
                   </div>
-                  <div>
-                    <span className="block text-[10px] uppercase tracking-wider text-zinc-500 mb-0.5">
-                      Contact
-                    </span>
-                    <p className={isDark ? "text-zinc-200" : "text-zinc-800"}>
-                      {record.interviewedName} · {record.primaryMobile}
-                    </p>
-                  </div>
+                  {contact && (
+                    <div>
+                      <span className="block text-[10px] uppercase tracking-wider text-zinc-500 mb-0.5">
+                        Contact
+                      </span>
+                      <p className={isDark ? "text-zinc-200" : "text-zinc-800"}>
+                        {contact.interviewedPerson.name} ·{" "}
+                        {contact.primaryMobile}
+                      </p>
+                    </div>
+                  )}
                 </div>
 
-                {/* Real-Time Feed */}
                 <div className="pt-2">
                   <div className="flex items-center justify-between mb-2">
                     <span className="text-[10px] uppercase tracking-widest text-zinc-500">
@@ -538,7 +534,9 @@ export function GeoCoordinatesClient() {
                       <div
                         key={ev.id}
                         className={`px-3 py-2 text-[11px] flex items-center justify-between gap-2 ${
-                          isDark ? "bg-black text-zinc-300" : "bg-white text-zinc-700"
+                          isDark
+                            ? "bg-black text-zinc-300"
+                            : "bg-white text-zinc-700"
                         }`}
                       >
                         <span className="truncate">{ev.message}</span>
@@ -551,7 +549,6 @@ export function GeoCoordinatesClient() {
                 </div>
               </div>
 
-              {/* Actions */}
               <div className="space-y-2">
                 <a
                   href={googleMapsDirectionsUrl}
@@ -563,17 +560,7 @@ export function GeoCoordinatesClient() {
                       : "bg-black text-white hover:bg-zinc-800"
                   }`}
                 >
-                  <span className="inline-flex items-center gap-2">
-                    <svg viewBox="0 0 16 16" fill="none" className="w-3.5 h-3.5">
-                      <path
-                        d="M14 2L7.5 14L6 8.5L0.5 7L14 2Z"
-                        stroke="currentColor"
-                        strokeWidth="1.4"
-                        strokeLinejoin="round"
-                      />
-                    </svg>
-                    Google Maps Directions
-                  </span>
+                  <span>Google Maps Directions</span>
                   <span className="text-[10px] font-normal tabular-nums opacity-70">
                     {coords.lat.toFixed(4)}, {coords.lng.toFixed(4)}
                   </span>
@@ -590,25 +577,24 @@ export function GeoCoordinatesClient() {
                   >
                     Full Profile
                   </Link>
-                  <a
-                    href={`tel:${record.primaryMobile}`}
-                    className={`flex-1 py-2.5 text-center text-xs font-medium uppercase tracking-wider transition-colors ${
-                      isDark
-                        ? "bg-black text-zinc-200 hover:text-white"
-                        : "bg-white text-zinc-800 hover:text-black"
-                    }`}
-                  >
-                    Call
-                  </a>
+                  {contact && (
+                    <a
+                      href={`tel:${contact.primaryMobile}`}
+                      className={`flex-1 py-2.5 text-center text-xs font-medium uppercase tracking-wider transition-colors ${
+                        isDark
+                          ? "bg-black text-zinc-200 hover:text-white"
+                          : "bg-white text-zinc-800 hover:text-black"
+                      }`}
+                    >
+                      Call
+                    </a>
+                  )}
                 </div>
               </div>
             </aside>
           </div>
         )}
       </main>
-
-      {/* Borderless Realtime QR Code Scanner */}
-      <QrScannerModal open={authOpen} onClose={() => setAuthOpen(false)} />
     </div>
   );
 }

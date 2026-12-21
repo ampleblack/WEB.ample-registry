@@ -6,6 +6,15 @@ import { TopNav } from "./TopNav";
 import { PrismI } from "./PrismI";
 import { QrScannerModal } from "./QrScannerModal";
 import { IosSpinnerOverlay } from "./IosSpinner";
+import {
+  getSystemSession,
+  logoutSystemSession,
+  manualSignIn,
+  scanBadge,
+  SystemApiError,
+  type SystemAuthSession,
+  verifyScannedId,
+} from "../lib/systemAuth";
 
 const PIN_LENGTH = 4;
 
@@ -18,9 +27,25 @@ export function LandingClient() {
     Array(PIN_LENGTH).fill("")
   );
   const [pinError, setPinError] = useState<string | null>(null);
+  const [pinSubmitting, setPinSubmitting] = useState(false);
+  const [scanId, setScanId] = useState<string | null>(null);
+  const [scannedEmployeeId, setScannedEmployeeId] = useState<string | null>(null);
+  const [manualMode, setManualMode] = useState(false);
+  const [manualEmployeeId, setManualEmployeeId] = useState("");
+  const [signedInSession, setSignedInSession] =
+    useState<SystemAuthSession | null>(null);
+  const [signingOut, setSigningOut] = useState(false);
   const [postScanLoading, setPostScanLoading] = useState(false);
-  const scanVerifiedRef = useRef(false);
+  const scannedPayloadRef = useRef<string | null>(null);
   const pinInputRefs = useRef<Array<HTMLInputElement | null>>([]);
+
+  useEffect(() => {
+    const existing = getSystemSession();
+    if (existing) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setSignedInSession(existing);
+    }
+  }, []);
 
   useEffect(() => {
     const saved = window.localStorage.getItem("ample-theme");
@@ -63,16 +88,34 @@ export function LandingClient() {
     return () => clearTimeout(timer);
   }, [postScanLoading, router]);
 
-  const handleQrDetected = () => {
-    scanVerifiedRef.current = true;
+  const handleQrDetected = (value: string) => {
+    scannedPayloadRef.current = value.trim();
   };
 
-  const handleScannerClose = () => {
+  const handleScannerClose = async () => {
     setAuthOpen(false);
-    if (scanVerifiedRef.current) {
-      scanVerifiedRef.current = false;
-      setPinDigits(Array(PIN_LENGTH).fill(""));
-      setPinError(null);
+    const qrPayload = scannedPayloadRef.current;
+    if (!qrPayload) return;
+    scannedPayloadRef.current = null;
+
+    setPinDigits(Array(PIN_LENGTH).fill(""));
+    setPinError(null);
+    setManualMode(false);
+    setScanId(null);
+    setScannedEmployeeId(null);
+
+    try {
+      const res = await scanBadge(qrPayload);
+      setScanId(res.scanId);
+      setScannedEmployeeId(res.employeeId);
+      setPinOpen(true);
+    } catch (err) {
+      const message =
+        err instanceof SystemApiError
+          ? err.message
+          : "Unable to verify badge. Please try manual sign-in.";
+      setManualMode(true);
+      setPinError(message);
       setPinOpen(true);
     }
   };
@@ -143,18 +186,46 @@ export function LandingClient() {
     pinInputRefs.current[Math.min(pasted.length, PIN_LENGTH - 1)]?.focus();
   };
 
-  const handlePinSubmit = (e: React.FormEvent<HTMLFormElement>) => {
+  const handlePinSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (pinDigits.join("").length < PIN_LENGTH) {
+    const pin = pinDigits.join("");
+    if (pin.length < PIN_LENGTH) {
       setPinError("Please enter all 4 digits to continue.");
       const firstEmpty = pinDigits.findIndex((d) => !d);
       if (firstEmpty >= 0) pinInputRefs.current[firstEmpty]?.focus();
       return;
     }
 
+    if (manualMode && !manualEmployeeId.trim()) {
+      setPinError("Please enter your Employee ID.");
+      return;
+    }
+
     setPinError(null);
-    setPinOpen(false);
-    setPostScanLoading(true);
+    setPinSubmitting(true);
+
+    try {
+      const session =
+        manualMode || !scanId
+          ? await manualSignIn(manualEmployeeId.trim(), pin)
+          : await verifyScannedId(scanId, pin);
+      setPinDigits(Array(PIN_LENGTH).fill(""));
+      setScanId(null);
+      setPinOpen(false);
+      setSignedInSession(session);
+    } catch (err) {
+      if (err instanceof SystemApiError) {
+        if (err.code === "SCAN_EXPIRED") {
+          setScanId(null);
+          setManualMode(true);
+        }
+        setPinError(err.message);
+      } else {
+        setPinError("Unable to reach the server. Please try again.");
+      }
+    } finally {
+      setPinSubmitting(false);
+    }
   };
 
   return (
@@ -183,6 +254,14 @@ export function LandingClient() {
         isDark={isDark}
         onToggleTheme={handleToggleTheme}
         onOpenAuth={() => setAuthOpen(true)}
+        signedInEmployee={signedInSession?.employee ?? null}
+        onSignOut={async () => {
+          if (signingOut) return;
+          setSigningOut(true);
+          await logoutSystemSession();
+          setSignedInSession(null);
+          setSigningOut(false);
+        }}
       />
 
       {/* Main Container */}
@@ -208,19 +287,56 @@ export function LandingClient() {
               </span>
             </h1>
 
-            <div className="mt-8 animate-title-line-2 flex justify-center">
-              <button
-                type="button"
-                onClick={() => setAuthOpen(true)}
-                className={`inline-flex items-center gap-2.5 rounded-full px-7 py-3.5 text-sm font-semibold transition-colors cursor-pointer ${
-                  isDark
-                    ? "bg-white text-black hover:bg-zinc-200"
-                    : "bg-black text-white hover:bg-zinc-800"
-                }`}
-              >
-                <span>Sign in</span>
-              </button>
-            </div>
+            {signedInSession ? (
+              <div className="mt-8 animate-title-line-2 flex justify-center">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPostScanLoading(true);
+                    router.push("/options");
+                  }}
+                  className={`inline-flex items-center gap-2.5 rounded-full px-7 py-3.5 text-sm font-semibold transition-colors cursor-pointer ${
+                    isDark
+                      ? "bg-white text-black hover:bg-zinc-200"
+                      : "bg-black text-white hover:bg-zinc-800"
+                  }`}
+                >
+                  <span>Go to Options &rarr;</span>
+                </button>
+              </div>
+            ) : (
+              <div className="mt-8 animate-title-line-2 flex flex-col items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => setAuthOpen(true)}
+                  className={`inline-flex items-center gap-2.5 rounded-full px-7 py-3.5 text-sm font-semibold transition-colors cursor-pointer ${
+                    isDark
+                      ? "bg-white text-black hover:bg-zinc-200"
+                      : "bg-black text-white hover:bg-zinc-800"
+                  }`}
+                >
+                  <span>Sign in</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setScanId(null);
+                    setScannedEmployeeId(null);
+                    setManualMode(true);
+                    setPinDigits(Array(PIN_LENGTH).fill(""));
+                    setPinError(null);
+                    setPinOpen(true);
+                  }}
+                  className={`text-xs underline underline-offset-4 transition-colors cursor-pointer ${
+                    isDark
+                      ? "text-zinc-400 hover:text-white"
+                      : "text-zinc-500 hover:text-black"
+                  }`}
+                >
+                  Manual sign-in with Employee ID
+                </button>
+              </div>
+            )}
           </div>
         </section>
       </main>
@@ -249,7 +365,11 @@ export function LandingClient() {
           >
             <div className="flex items-center justify-between gap-3">
               <span className="text-[11px] uppercase tracking-[0.14em] text-zinc-500">
-                QR Verified · Security PIN
+                {manualMode
+                  ? "Manual Sign-in"
+                  : scannedEmployeeId
+                    ? `QR Verified · ${scannedEmployeeId}`
+                    : "QR Verified · Security PIN"}
               </span>
               <button
                 type="button"
@@ -268,7 +388,7 @@ export function LandingClient() {
               id="pin-modal-title"
               className="mt-4 text-xl font-medium tracking-tight"
             >
-              Enter 4-digit PIN
+              {manualMode ? "Sign in with Employee ID" : "Enter 4-digit PIN"}
             </h2>
             <p
               className={`mt-1.5 text-xs leading-relaxed ${
@@ -280,6 +400,34 @@ export function LandingClient() {
             </p>
 
             <form onSubmit={handlePinSubmit} className="mt-5">
+              {manualMode && (
+                <div className="mb-4">
+                  <label
+                    htmlFor="manual-employee-id"
+                    className={`block text-[11px] uppercase tracking-wider mb-1.5 ${
+                      isDark ? "text-zinc-400" : "text-zinc-600"
+                    }`}
+                  >
+                    Employee ID
+                  </label>
+                  <input
+                    id="manual-employee-id"
+                    type="text"
+                    value={manualEmployeeId}
+                    onChange={(e) => {
+                      setManualEmployeeId(e.target.value);
+                      setPinError(null);
+                    }}
+                    placeholder="AB-27-00001-A"
+                    autoComplete="username"
+                    className={`h-11 w-full rounded-none px-3 text-sm font-medium focus:outline-none transition-colors ${
+                      isDark
+                        ? "bg-black text-white placeholder:text-zinc-600 focus:ring-1 focus:ring-white"
+                        : "bg-zinc-100 text-black placeholder:text-zinc-400 focus:ring-1 focus:ring-black"
+                    }`}
+                  />
+                </div>
+              )}
               <div
                 className="grid grid-cols-4 gap-2.5"
                 role="group"
@@ -314,13 +462,14 @@ export function LandingClient() {
 
               <button
                 type="submit"
-                className={`mt-6 w-full py-3 text-xs font-semibold uppercase tracking-widest transition-colors cursor-pointer ${
+                disabled={pinSubmitting}
+                className={`mt-6 w-full py-3 text-xs font-semibold uppercase tracking-widest transition-colors cursor-pointer disabled:opacity-50 ${
                   isDark
                     ? "bg-white text-black hover:bg-zinc-200"
                     : "bg-black text-white hover:bg-zinc-800"
                 }`}
               >
-                Verify PIN &amp; Continue &rarr;
+                {pinSubmitting ? "Verifying..." : "Verify PIN & Continue →"}
               </button>
             </form>
           </div>

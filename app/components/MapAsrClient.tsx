@@ -1,18 +1,33 @@
 "use client";
 
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useCallback } from "react";
 import Link from "next/link";
-import { useSearchParams } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { TopNav } from "./TopNav";
-import { QrScannerModal } from "./QrScannerModal";
 import {
-  AsrRecord,
-  SAMPLE_ASR_RECORDS,
-  getAllAsrRecords,
-  normalizeAsrId,
-  updateAsrMapping,
-} from "../lib/asrStore";
-import { appendImmutableLog } from "../lib/logStore";
+  getAccessTokenRemainingSeconds,
+  getSystemSession,
+  logoutSystemSession,
+  refreshSystemSession,
+  SystemApiError,
+  systemFetch,
+  type SystemAuthSession,
+} from "../lib/systemAuth";
+
+interface MappingData {
+  asrId: string;
+  storeName: string;
+  mapped: boolean;
+  version: number;
+  latitude: number | null;
+  longitude: number | null;
+  outsidePhotoUrl: string | null;
+  insidePhotoUrl: string | null;
+  mappedAt: string | null;
+  mappedBy: string | null;
+  locality: string;
+  address: string;
+}
 
 function playMapSuccessChime() {
   try {
@@ -31,8 +46,8 @@ function playMapSuccessChime() {
     master.connect(ctx.destination);
 
     const notes = [
-      { freq: 783.99, start: 0, duration: 0.14, gain: 0.42 }, // G5
-      { freq: 1046.5, start: 0.09, duration: 0.42, gain: 0.48 }, // C6
+      { freq: 783.99, start: 0, duration: 0.14, gain: 0.42 },
+      { freq: 1046.5, start: 0.09, duration: 0.42, gain: 0.48 },
     ];
 
     for (const note of notes) {
@@ -53,7 +68,13 @@ function playMapSuccessChime() {
     }
 
     setTimeout(() => {
-      void ctx.close();
+      try {
+        if (ctx.state === "running") {
+          void ctx.close().catch(() => {});
+        }
+      } catch {
+        // Ignore AudioContext close errors
+      }
     }, 800);
   } catch {
     // Ignore audio errors
@@ -61,6 +82,7 @@ function playMapSuccessChime() {
 }
 
 export function MapAsrClient() {
+  const router = useRouter();
   const searchParams = useSearchParams();
   const idParam = searchParams.get("id") || "";
   const returnTo = searchParams.get("returnTo") || "";
@@ -69,22 +91,64 @@ export function MapAsrClient() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const [isDark, setIsDark] = useState(true);
-  const [authOpen, setAuthOpen] = useState(false);
+  const [session, setSession] = useState<SystemAuthSession | null>(null);
+  const [tokenSecondsLeft, setTokenSecondsLeft] = useState<number | null>(null);
 
-  const [records, setRecords] = useState<AsrRecord[]>(SAMPLE_ASR_RECORDS);
+  const [recentIds, setRecentIds] = useState<string[]>([]);
   const [asrInput, setAsrInput] = useState("");
-  const [matchedRecord, setMatchedRecord] = useState<AsrRecord | null>(null);
+  const [mapping, setMapping] = useState<MappingData | null>(null);
   const [asrError, setAsrError] = useState<string | null>(null);
+  const [loadingAsr, setLoadingAsr] = useState(false);
 
   const [activeShot, setActiveShot] = useState<"outside" | "inside">("outside");
-  const [outsidePhoto, setOutsidePhoto] = useState<string | null>(null);
-  const [insidePhoto, setInsidePhoto] = useState<string | null>(null);
+  const [outsidePreview, setOutsidePreview] = useState<string | null>(null);
+  const [insidePreview, setInsidePreview] = useState<string | null>(null);
+  const [outsideFile, setOutsideFile] = useState<File | null>(null);
+  const [insideFile, setInsideFile] = useState<File | null>(null);
   const [camError, setCamError] = useState<string | null>(null);
 
   const [latInput, setLatInput] = useState("");
   const [lngInput, setLngInput] = useState("");
-  const [coordError, setCoordError] = useState<string | null>(null);
-  const [done, setDone] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [savedResult, setSavedResult] = useState<MappingData | null>(null);
+
+  const loadRecentIds = useCallback(async () => {
+    try {
+      const res = await systemFetch<{ items: string[] }>("/asrs/recent?limit=5");
+      setRecentIds(res.items);
+    } catch {
+      // Non-blocking
+    }
+  }, []);
+
+  const loadMapping = useCallback(async (asrId: string) => {
+    setLoadingAsr(true);
+    setAsrError(null);
+    setSaveError(null);
+    setSavedResult(null);
+
+    try {
+      const data = await systemFetch<MappingData>(`/asrs/${asrId}/mapping`);
+      setMapping(data);
+      setOutsidePreview(data.outsidePhotoUrl);
+      setInsidePreview(data.insidePhotoUrl);
+      setOutsideFile(null);
+      setInsideFile(null);
+      setLatInput(data.latitude !== null ? String(data.latitude) : "");
+      setLngInput(data.longitude !== null ? String(data.longitude) : "");
+      setActiveShot("outside");
+    } catch (err) {
+      setMapping(null);
+      setAsrError(
+        err instanceof SystemApiError
+          ? err.message
+          : "No issued record found for this ASR ID."
+      );
+    } finally {
+      setLoadingAsr(false);
+    }
+  }, []);
 
   useEffect(() => {
     const saved = window.localStorage.getItem("ample-theme");
@@ -92,30 +156,49 @@ export function MapAsrClient() {
       // eslint-disable-next-line react-hooks/set-state-in-effect
       setIsDark(false);
     }
-    const all = getAllAsrRecords();
-    setRecords(all);
 
-    if (idParam) {
-      const target = normalizeAsrId(idParam);
-      const preselected = all.find((r) => normalizeAsrId(r.id) === target);
-      if (preselected) {
-        setAsrInput(`${preselected.id.slice(0, 4)} ${preselected.id.slice(4)}`);
-        setMatchedRecord(preselected);
-        setOutsidePhoto(preselected.photos?.outside ?? null);
-        setInsidePhoto(preselected.photos?.inside ?? null);
-        setLatInput(
-          preselected.coordinates ? String(preselected.coordinates.lat) : ""
-        );
-        setLngInput(
-          preselected.coordinates ? String(preselected.coordinates.lng) : ""
-        );
-      }
+    const current = getSystemSession();
+    if (!current) {
+      router.push("/");
+      return;
     }
-  }, [idParam]);
+    setSession(current);
+    setTokenSecondsLeft(getAccessTokenRemainingSeconds(current));
+    void loadRecentIds();
 
-  // Open camera on top once ASR ID is matched and not yet done
+    if (idParam && /^\d{5}$/.test(idParam.trim())) {
+      const clean = idParam.trim();
+      setAsrInput(clean);
+      void loadMapping(clean);
+    }
+  }, [idParam, router, loadRecentIds, loadMapping]);
+
   useEffect(() => {
-    if (!matchedRecord || done) return;
+    if (!session) return;
+    let refreshing = false;
+    const interval = window.setInterval(async () => {
+      const latest = getSystemSession();
+      if (!latest) return;
+      const remaining = getAccessTokenRemainingSeconds(latest);
+      setTokenSecondsLeft(remaining);
+      if (remaining !== null && remaining <= 15 && !refreshing) {
+        refreshing = true;
+        const refreshed = await refreshSystemSession();
+        if (refreshed) {
+          setSession(refreshed);
+          setTokenSecondsLeft(getAccessTokenRemainingSeconds(refreshed));
+        } else {
+          router.push("/");
+        }
+        refreshing = false;
+      }
+    }, 1000);
+    return () => window.clearInterval(interval);
+  }, [session, router]);
+
+  // Open camera once ASR is loaded and not yet saved
+  useEffect(() => {
+    if (!mapping || savedResult) return;
 
     let stream: MediaStream | null = null;
     let cancelled = false;
@@ -123,7 +206,7 @@ export function MapAsrClient() {
     async function startCamera() {
       setCamError(null);
       if (!navigator.mediaDevices?.getUserMedia) {
-        setCamError("Camera access is not supported in this browser.");
+        setCamError("Camera access is unavailable; you can upload files below.");
         return;
       }
       try {
@@ -141,12 +224,12 @@ export function MapAsrClient() {
         }
       } catch {
         if (!cancelled) {
-          setCamError("Camera permission denied or unavailable.");
+          setCamError("Camera permission denied or unavailable; upload files below.");
         }
       }
     }
 
-    startCamera();
+    void startCamera();
 
     return () => {
       cancelled = true;
@@ -154,7 +237,7 @@ export function MapAsrClient() {
         stream.getTracks().forEach((t) => t.stop());
       }
     };
-  }, [matchedRecord, done]);
+  }, [mapping, savedResult]);
 
   const handleToggleTheme = () => {
     setIsDark((prev) => {
@@ -166,26 +249,12 @@ export function MapAsrClient() {
 
   const handleFindAsr = (e: React.FormEvent) => {
     e.preventDefault();
-    const target = normalizeAsrId(asrInput);
-    if (!target) {
-      setAsrError("Please enter an ASR ID.");
+    const clean = asrInput.replace(/\s+/g, "");
+    if (!/^\d{5}$/.test(clean)) {
+      setAsrError("Enter five numeric digits from 10000 to 99999.");
       return;
     }
-    const latest = getAllAsrRecords();
-    setRecords(latest);
-    const found = latest.find((r) => normalizeAsrId(r.id) === target);
-    if (!found) {
-      setAsrError("No ASR record found for this ID.");
-      return;
-    }
-    setAsrError(null);
-    setMatchedRecord(found);
-    setOutsidePhoto(found.photos?.outside ?? null);
-    setInsidePhoto(found.photos?.inside ?? null);
-    setLatInput(found.coordinates ? String(found.coordinates.lat) : "");
-    setLngInput(found.coordinates ? String(found.coordinates.lng) : "");
-    setActiveShot("outside");
-    setDone(false);
+    void loadMapping(clean);
   };
 
   const handleCapture = (slot: "outside" | "inside") => {
@@ -199,18 +268,55 @@ export function MapAsrClient() {
     if (!ctx) return;
 
     ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
-    const dataUrl = canvas.toDataURL("image/jpeg", 0.85);
-    if (slot === "outside") {
-      setOutsidePhoto(dataUrl);
-      if (!insidePhoto) setActiveShot("inside");
-    } else {
-      setInsidePhoto(dataUrl);
-    }
+    canvas.toBlob(
+      (blob) => {
+        if (!blob) return;
+        const file = new File([blob], `${slot}-${Date.now()}.jpg`, {
+          type: "image/jpeg",
+        });
+        const previewUrl = URL.createObjectURL(blob);
+        if (slot === "outside") {
+          setOutsideFile(file);
+          setOutsidePreview(previewUrl);
+          if (!insideFile) setActiveShot("inside");
+        } else {
+          setInsideFile(file);
+          setInsidePreview(previewUrl);
+        }
+        setSaveError(null);
+      },
+      "image/jpeg",
+      0.88
+    );
   };
 
-  const handleSaveMapping = (e: React.FormEvent) => {
+  const handleFileSelect = (
+    slot: "outside" | "inside",
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const previewUrl = URL.createObjectURL(file);
+    if (slot === "outside") {
+      setOutsideFile(file);
+      setOutsidePreview(previewUrl);
+    } else {
+      setInsideFile(file);
+      setInsidePreview(previewUrl);
+    }
+    setSaveError(null);
+  };
+
+  const handleSaveMapping = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!matchedRecord) return;
+    if (!mapping || saving) return;
+
+    if (!outsideFile || !insideFile) {
+      setSaveError(
+        "Capture or select both outside and inside photographs to save mapping."
+      );
+      return;
+    }
 
     const lat = parseFloat(latInput);
     const lng = parseFloat(lngInput);
@@ -222,36 +328,43 @@ export function MapAsrClient() {
       lng < -180 ||
       lng > 180
     ) {
-      setCoordError("Enter valid latitude (-90 to 90) and longitude (-180 to 180).");
+      setSaveError(
+        "Enter valid decimal latitude (-90 to 90) and longitude (-180 to 180)."
+      );
       return;
     }
 
-    setCoordError(null);
-    updateAsrMapping(matchedRecord.id, {
-      coordinates: {
-        lat,
-        lng,
-        zone: matchedRecord.locality,
-      },
-      photos: {
-        outside: outsidePhoto ?? undefined,
-        inside: insidePhoto ?? undefined,
-      },
-    });
+    setSaveError(null);
+    setSaving(true);
 
-    appendImmutableLog({
-      action: "MAP_ASR",
-      target: `${matchedRecord.id.slice(0, 4)} ${matchedRecord.id.slice(4)} · ${matchedRecord.shopName}`,
-      summary: "Mapped store outside/inside photos & manual coordinates",
-      metadata: {
-        Coordinates: `${lat.toFixed(4)}, ${lng.toFixed(4)}`,
-        "Outside Photo": outsidePhoto ? "Captured" : "Skipped",
-        "Inside Photo": insidePhoto ? "Captured" : "Skipped",
-      },
-    });
+    try {
+      const formData = new FormData();
+      formData.append("latitude", String(lat));
+      formData.append("longitude", String(lng));
+      formData.append("version", String(mapping.version));
+      formData.append("outsidePhoto", outsideFile);
+      formData.append("insidePhoto", insideFile);
 
-    playMapSuccessChime();
-    setDone(true);
+      const res = await systemFetch<MappingData>(
+        `/asrs/${mapping.asrId}/mapping`,
+        {
+          method: "PUT",
+          body: formData,
+        }
+      );
+
+      playMapSuccessChime();
+      setSavedResult(res);
+      setMapping(res);
+    } catch (err) {
+      setSaveError(
+        err instanceof SystemApiError
+          ? err.message
+          : "Failed to save store mapping."
+      );
+    } finally {
+      setSaving(false);
+    }
   };
 
   const inputClass = `w-full rounded-none px-3.5 py-2.5 text-sm focus:outline-none transition-colors ${
@@ -270,7 +383,13 @@ export function MapAsrClient() {
       <TopNav
         isDark={isDark}
         onToggleTheme={handleToggleTheme}
-        onOpenAuth={() => setAuthOpen(true)}
+        onOpenAuth={() => router.push("/")}
+        signedInEmployee={session?.employee ?? null}
+        tokenSecondsLeft={tokenSecondsLeft}
+        onSignOut={async () => {
+          await logoutSystemSession();
+          router.push("/");
+        }}
       />
 
       <main className="flex-1 w-full max-w-3xl mx-auto px-4 sm:px-6 md:px-10 pt-6 sm:pt-8 pb-16 sm:pb-20">
@@ -290,9 +409,12 @@ export function MapAsrClient() {
         </div>
 
         {/* Step 1: Enter ASR ID */}
-        {!matchedRecord && (
+        {!mapping && (
           <div className="space-y-4">
-            <form onSubmit={handleFindAsr} className="flex flex-col sm:flex-row gap-2">
+            <form
+              onSubmit={handleFindAsr}
+              className="flex flex-col sm:flex-row gap-2"
+            >
               <input
                 type="text"
                 autoFocus
@@ -301,8 +423,8 @@ export function MapAsrClient() {
                   setAsrInput(e.target.value);
                   if (asrError) setAsrError(null);
                 }}
-                placeholder="Enter ASR ID (e.g. 48K2 9M73)"
-                className={`min-w-0 flex-1 rounded-none px-4 py-3 text-sm tabular-nums tracking-wider uppercase focus:outline-none ${
+                placeholder="Enter 5-digit ASR ID (e.g. 61842)"
+                className={`min-w-0 flex-1 rounded-none px-4 py-3 text-sm tabular-nums tracking-wider focus:outline-none ${
                   isDark
                     ? "bg-zinc-900 text-white placeholder:text-zinc-600 focus:bg-zinc-800"
                     : "bg-zinc-100 text-black placeholder:text-zinc-400 focus:bg-zinc-200/80"
@@ -310,49 +432,52 @@ export function MapAsrClient() {
               />
               <button
                 type="submit"
-                className={`w-full sm:w-auto rounded-none px-6 py-3 text-xs font-semibold uppercase tracking-widest transition-colors cursor-pointer ${
+                disabled={loadingAsr}
+                className={`w-full sm:w-auto rounded-none px-6 py-3 text-xs font-semibold uppercase tracking-widest transition-colors cursor-pointer disabled:opacity-50 ${
                   isDark
                     ? "bg-white text-black hover:bg-zinc-200"
                     : "bg-black text-white hover:bg-zinc-800"
                 }`}
               >
-                Continue
+                {loadingAsr ? "Loading..." : "Continue"}
               </button>
             </form>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <span
-                className={`text-[11px] uppercase tracking-wider ${
-                  isDark ? "text-zinc-500" : "text-zinc-400"
-                }`}
-              >
-                Recent IDs:
-              </span>
-              {records.slice(0, 5).map((rec) => (
-                <button
-                  key={rec.id}
-                  type="button"
-                  onClick={() => {
-                    setAsrInput(`${rec.id.slice(0, 4)} ${rec.id.slice(4)}`);
-                    setAsrError(null);
-                  }}
-                  className={`px-2.5 py-1 text-[11px] tabular-nums tracking-wider cursor-pointer ${
-                    isDark
-                      ? "bg-zinc-900 text-zinc-400 hover:text-white"
-                      : "bg-zinc-100 text-zinc-600 hover:text-black"
+            {recentIds.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  className={`text-[11px] uppercase tracking-wider ${
+                    isDark ? "text-zinc-500" : "text-zinc-400"
                   }`}
                 >
-                  {rec.id.slice(0, 4)} {rec.id.slice(4)}
-                </button>
-              ))}
-            </div>
+                  Recent IDs:
+                </span>
+                {recentIds.map((id) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => {
+                      setAsrInput(id);
+                      void loadMapping(id);
+                    }}
+                    className={`px-2.5 py-1 text-[11px] tabular-nums tracking-wider cursor-pointer ${
+                      isDark
+                        ? "bg-zinc-900 text-zinc-400 hover:text-white"
+                        : "bg-zinc-100 text-zinc-600 hover:text-black"
+                    }`}
+                  >
+                    {id}
+                  </button>
+                ))}
+              </div>
+            )}
 
             {asrError && <p className="text-xs text-red-400">{asrError}</p>}
           </div>
         )}
 
         {/* Step 2: Camera on Top (Outside & Inside) + Manual Coordinates */}
-        {matchedRecord && !done && (
+        {mapping && !savedResult && (
           <div className="space-y-8">
             {/* Selected Store Strip */}
             <div
@@ -362,13 +487,23 @@ export function MapAsrClient() {
             >
               <div className="min-w-0">
                 <span className="text-[10px] uppercase tracking-widest text-zinc-500">
-                  {matchedRecord.id.slice(0, 4)} {matchedRecord.id.slice(4)}
+                  {mapping.asrId} · Version {mapping.version}
+                  {mapping.mapped ? " · Mapped" : " · Unmapped"}
                 </span>
-                <p className="truncate text-base font-medium">{matchedRecord.shopName}</p>
+                <p className="truncate text-base font-medium">
+                  {mapping.storeName}
+                </p>
+                <p className="truncate text-xs text-zinc-500">
+                  {mapping.locality} — {mapping.address}
+                </p>
               </div>
               <button
                 type="button"
-                onClick={() => setMatchedRecord(null)}
+                onClick={() => {
+                  setMapping(null);
+                  setOutsideFile(null);
+                  setInsideFile(null);
+                }}
                 className={`shrink-0 px-3 py-1.5 text-xs uppercase tracking-wider cursor-pointer ${
                   isDark
                     ? "bg-black text-zinc-400 hover:text-white"
@@ -438,12 +573,22 @@ export function MapAsrClient() {
                 </div>
               </div>
 
-              {/* Outside & Inside Captured Previews */}
+              {/* Outside & Inside Previews + File Fallback */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 {(
                   [
-                    { key: "outside", label: "Outside Picture", src: outsidePhoto },
-                    { key: "inside", label: "Inside Picture", src: insidePhoto },
+                    {
+                      key: "outside",
+                      label: "Outside Picture",
+                      src: outsidePreview,
+                      file: outsideFile,
+                    },
+                    {
+                      key: "inside",
+                      label: "Inside Picture",
+                      src: insidePreview,
+                      file: insideFile,
+                    },
                   ] as const
                 ).map((item) => (
                   <div
@@ -453,20 +598,39 @@ export function MapAsrClient() {
                     }`}
                   >
                     <div className="flex items-center justify-between text-xs">
-                      <span className="font-medium">{item.label}</span>
-                      {item.src && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (item.key === "outside") setOutsidePhoto(null);
-                            else setInsidePhoto(null);
-                            setActiveShot(item.key);
-                          }}
-                          className="text-[11px] uppercase tracking-wider text-zinc-400 hover:text-white cursor-pointer"
-                        >
-                          Clear
-                        </button>
-                      )}
+                      <span className="font-medium">
+                        {item.label}
+                        {item.file ? " (New)" : ""}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <label className="text-[11px] uppercase tracking-wider text-zinc-400 hover:text-white cursor-pointer">
+                          Upload
+                          <input
+                            type="file"
+                            accept="image/jpeg,image/png,image/webp"
+                            className="hidden"
+                            onChange={(e) => handleFileSelect(item.key, e)}
+                          />
+                        </label>
+                        {item.src && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (item.key === "outside") {
+                                setOutsidePreview(null);
+                                setOutsideFile(null);
+                              } else {
+                                setInsidePreview(null);
+                                setInsideFile(null);
+                              }
+                              setActiveShot(item.key);
+                            }}
+                            className="text-[11px] uppercase tracking-wider text-zinc-400 hover:text-white cursor-pointer"
+                          >
+                            Clear
+                          </button>
+                        )}
+                      </div>
                     </div>
                     <div
                       className={`aspect-[16/10] flex items-center justify-center overflow-hidden ${
@@ -514,7 +678,7 @@ export function MapAsrClient() {
                     required
                     value={latInput}
                     onChange={(e) => setLatInput(e.target.value)}
-                    placeholder="e.g. 26.6013"
+                    placeholder="e.g. 19.0607"
                     className={inputClass}
                   />
                 </div>
@@ -535,36 +699,35 @@ export function MapAsrClient() {
                     required
                     value={lngInput}
                     onChange={(e) => setLngInput(e.target.value)}
-                    placeholder="e.g. 91.5161"
+                    placeholder="e.g. 72.8362"
                     className={inputClass}
                   />
                 </div>
               </div>
 
-              {coordError && (
-                <p className="text-xs text-red-400">{coordError}</p>
-              )}
+              {saveError && <p className="text-xs text-red-400">{saveError}</p>}
 
               <div className="flex justify-end pt-2">
                 <button
                   type="submit"
-                  className={`w-full sm:w-auto rounded-none px-7 py-3 text-xs font-semibold uppercase tracking-widest transition-colors cursor-pointer ${
+                  disabled={saving}
+                  className={`w-full sm:w-auto rounded-none px-7 py-3 text-xs font-semibold uppercase tracking-widest transition-colors cursor-pointer disabled:opacity-50 ${
                     isDark
                       ? "bg-white text-black hover:bg-zinc-200"
                       : "bg-black text-white hover:bg-zinc-800"
                   }`}
                 >
-                  Done
+                  {saving ? "Uploading..." : "Done"}
                 </button>
               </div>
             </form>
           </div>
         )}
 
-        {/* Done State */}
-        {matchedRecord && done && (
+        {/* Done State with Uploaded R2 URLs */}
+        {savedResult && (
           <div
-            className={`py-14 px-6 flex flex-col items-center justify-center text-center ${
+            className={`py-10 px-6 flex flex-col items-center justify-center text-center ${
               isDark ? "bg-zinc-900" : "bg-zinc-100"
             }`}
           >
@@ -586,17 +749,60 @@ export function MapAsrClient() {
             </div>
 
             <span className="text-[10px] uppercase tracking-[0.2em] text-zinc-500 mb-2">
-              ASR Mapped
+              ASR Mapped · Version {savedResult.version}
             </span>
             <p className="text-2xl font-medium tracking-tight">
-              {matchedRecord.shopName}
+              {savedResult.storeName}
             </p>
             <p className="mt-1 text-xs tabular-nums text-zinc-400">
-              {parseFloat(latInput).toFixed(4)}° N,{" "}
-              {parseFloat(lngInput).toFixed(4)}° E
+              {savedResult.latitude?.toFixed(4)}° N,{" "}
+              {savedResult.longitude?.toFixed(4)}° E
             </p>
 
-            <div className="flex items-center gap-3 mt-8">
+            {/* Uploaded R2 Signed URLs & Previews */}
+            <div className="mt-6 w-full max-w-xl grid grid-cols-1 sm:grid-cols-2 gap-4 text-left">
+              {[
+                {
+                  label: "Outside Photo URL",
+                  url: savedResult.outsidePhotoUrl,
+                },
+                {
+                  label: "Inside Photo URL",
+                  url: savedResult.insidePhotoUrl,
+                },
+              ].map((item) => (
+                <div
+                  key={item.label}
+                  className={`p-3 space-y-2 ${
+                    isDark ? "bg-black" : "bg-white"
+                  }`}
+                >
+                  <span className="block text-[10px] uppercase tracking-wider text-zinc-500">
+                    {item.label}
+                  </span>
+                  {item.url && (
+                    <>
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img
+                        src={item.url}
+                        alt={item.label}
+                        className="w-full aspect-[16/10] object-cover"
+                      />
+                      <a
+                        href={item.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="block text-[11px] text-blue-400 hover:underline break-all line-clamp-2"
+                      >
+                        {item.url}
+                      </a>
+                    </>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-center gap-3 mt-8">
               {returnTo ? (
                 <Link
                   href={returnTo}
@@ -610,7 +816,7 @@ export function MapAsrClient() {
                 </Link>
               ) : (
                 <Link
-                  href={`/options/geo/coordinates?id=${matchedRecord.id}`}
+                  href={`/options/geo/coordinates?id=${savedResult.asrId}`}
                   className={`px-5 py-2.5 text-xs font-semibold uppercase tracking-wider transition-colors ${
                     isDark
                       ? "bg-white text-black hover:bg-zinc-200"
@@ -634,9 +840,6 @@ export function MapAsrClient() {
           </div>
         )}
       </main>
-
-      {/* Borderless Realtime QR Code Scanner */}
-      <QrScannerModal open={authOpen} onClose={() => setAuthOpen(false)} />
     </div>
   );
 }

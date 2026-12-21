@@ -4,11 +4,14 @@ import React, { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import jsQR from "jsqr";
 import {
-  SAMPLE_ASR_RECORDS,
-  getAllAsrRecords,
-  normalizeAsrId,
-} from "../lib/asrStore";
-import { appendImmutableLog } from "../lib/logStore";
+  beginOnboardingVisit,
+  closeOnboardingVisit,
+  saveOnboardingVisitState,
+  startOrResumeOnboarding,
+  uploadVisitEmployeePhoto,
+  verifyVisitBadge,
+} from "../lib/onboardingApi";
+import { SystemApiError, systemFetch } from "../lib/systemAuth";
 
 interface OnboardingModalProps {
   open: boolean;
@@ -30,7 +33,6 @@ interface BarcodeDetectorConstructor {
   new (options?: { formats: string[] }): BarcodeDetectorInstance;
 }
 
-/** Distinct Beep #1: Face capture confirmation tone (D5 -> G5 soft chime) */
 function playFaceCaptureBeep(ctx: AudioContext | null) {
   if (!ctx) return;
   try {
@@ -41,8 +43,8 @@ function playFaceCaptureBeep(ctx: AudioContext | null) {
     master.connect(ctx.destination);
 
     const notes = [
-      { freq: 587.33, start: 0, dur: 0.11 }, // D5
-      { freq: 783.99, start: 0.08, dur: 0.24 }, // G5
+      { freq: 587.33, start: 0, dur: 0.11 },
+      { freq: 783.99, start: 0.08, dur: 0.24 },
     ];
     for (const n of notes) {
       const osc = ctx.createOscillator();
@@ -62,7 +64,6 @@ function playFaceCaptureBeep(ctx: AudioContext | null) {
   }
 }
 
-/** Distinct Beep #2: Employee QR verified tone (C6 -> E6 crisp sine chime) */
 function playQrVerifiedBeep(ctx: AudioContext | null) {
   if (!ctx) return;
   try {
@@ -73,8 +74,8 @@ function playQrVerifiedBeep(ctx: AudioContext | null) {
     master.connect(ctx.destination);
 
     const notes = [
-      { freq: 1046.5, start: 0, dur: 0.12 }, // C6
-      { freq: 1318.51, start: 0.1, dur: 0.34 }, // E6
+      { freq: 1046.5, start: 0, dur: 0.12 },
+      { freq: 1318.51, start: 0.1, dur: 0.34 },
     ];
     for (const n of notes) {
       const osc = ctx.createOscillator();
@@ -105,26 +106,63 @@ export function OnboardingModal({
   const audioCtxRef = useRef<AudioContext | null>(null);
 
   const [step, setStep] = useState<OnboardingStep>("face");
-  const [capturedFace, setCapturedFace] = useState<string | null>(null);
+  const [visitId, setVisitId] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const [capturedFacePreview, setCapturedFacePreview] = useState<string | null>(
+    null
+  );
+  const [capturedFaceFile, setCapturedFaceFile] = useState<File | null>(null);
   const [camError, setCamError] = useState<string | null>(null);
+
   const [qrStatus, setQrStatus] = useState<
     "starting" | "scanning" | "detected" | "error"
   >("starting");
   const [employeeQr, setEmployeeQr] = useState<string | null>(null);
+  const [manualBadgeId, setManualBadgeId] = useState("");
+  const [badgeError, setBadgeError] = useState<string | null>(null);
+
+  const [recentAsrs, setRecentAsrs] = useState<string[]>([]);
   const [asrInput, setAsrInput] = useState("");
   const [asrError, setAsrError] = useState<string | null>(null);
 
-  // Reset state when modal opens
   useEffect(() => {
     if (!open) return;
+
+    let cancelled = false;
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setStep("face");
-    setCapturedFace(null);
+    setVisitId(null);
+    setBusy(false);
+    setCapturedFacePreview(null);
+    setCapturedFaceFile(null);
     setCamError(null);
     setQrStatus("starting");
     setEmployeeQr(null);
+    setManualBadgeId("");
+    setBadgeError(null);
     setAsrInput("");
     setAsrError(null);
+
+    beginOnboardingVisit()
+      .then((res) => {
+        if (!cancelled) setVisitId(res.visitId);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setCamError(
+            err instanceof SystemApiError
+              ? err.message
+              : "Failed to start onboarding visit."
+          );
+        }
+      });
+
+    systemFetch<{ items: string[] }>("/asrs/recent?limit=5")
+      .then((res) => {
+        if (!cancelled) setRecentAsrs(res.items);
+      })
+      .catch(() => {});
 
     try {
       const AudioCtx =
@@ -142,21 +180,34 @@ export function OnboardingModal({
     } catch {
       // Ignore AudioContext init error
     }
+
+    return () => {
+      cancelled = true;
+    };
   }, [open]);
 
-  // Escape key handler
+  const handleClose = () => {
+    if (visitId) {
+      void closeOnboardingVisit(visitId);
+    }
+    onClose();
+  };
+
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") {
+        if (visitId) void closeOnboardingVisit(visitId);
+        onClose();
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+  }, [open, onClose, visitId]);
 
   // Step 1: Front camera for Face Capture
   useEffect(() => {
-    if (!open || step !== "face" || capturedFace) return;
+    if (!open || step !== "face" || capturedFacePreview) return;
 
     let stream: MediaStream | null = null;
     let cancelled = false;
@@ -164,7 +215,7 @@ export function OnboardingModal({
     async function startFaceCam() {
       setCamError(null);
       if (!navigator.mediaDevices?.getUserMedia) {
-        setCamError("Camera access is not supported in this browser.");
+        setCamError("Camera unavailable; upload a fresh photo below.");
         return;
       }
       try {
@@ -182,18 +233,42 @@ export function OnboardingModal({
         }
       } catch {
         if (!cancelled) {
-          setCamError("Camera permission denied or unavailable.");
+          setCamError("Camera unavailable; upload a fresh photo below.");
         }
       }
     }
 
-    startFaceCam();
+    void startFaceCam();
 
     return () => {
       cancelled = true;
       if (stream) stream.getTracks().forEach((t) => t.stop());
     };
-  }, [open, step, capturedFace]);
+  }, [open, step, capturedFacePreview]);
+
+  const submitBadgePayload = async (qrPayload: string) => {
+    if (!visitId || busy) return;
+    setBusy(true);
+    setBadgeError(null);
+    try {
+      const res = await verifyVisitBadge(visitId, qrPayload.trim());
+      setEmployeeQr(res.employeeId);
+      setQrStatus("detected");
+      playQrVerifiedBeep(audioCtxRef.current);
+      setTimeout(() => {
+        setStep("asr");
+      }, 650);
+    } catch (err) {
+      setBadgeError(
+        err instanceof SystemApiError
+          ? err.message
+          : "Badge verification failed."
+      );
+      setQrStatus("scanning");
+    } finally {
+      setBusy(false);
+    }
+  };
 
   // Step 2: Employee ID QR auto-detection
   useEffect(() => {
@@ -201,18 +276,12 @@ export function OnboardingModal({
 
     let stream: MediaStream | null = null;
     let rafId = 0;
-    let nextTimer: ReturnType<typeof setTimeout> | null = null;
     let cancelled = false;
 
     const handleDetected = (val: string) => {
       if (cancelled) return;
       cancelled = true;
-      setEmployeeQr(val);
-      setQrStatus("detected");
-      playQrVerifiedBeep(audioCtxRef.current);
-      nextTimer = setTimeout(() => {
-        setStep("asr");
-      }, 950);
+      void submitBadgePayload(val);
     };
 
     async function startQrCam() {
@@ -220,7 +289,7 @@ export function OnboardingModal({
       setCamError(null);
       if (!navigator.mediaDevices?.getUserMedia) {
         setQrStatus("error");
-        setCamError("Camera access is not supported in this browser.");
+        setCamError("Camera unavailable; enter your Employee ID below.");
         return;
       }
       try {
@@ -292,19 +361,19 @@ export function OnboardingModal({
       } catch {
         if (!cancelled) {
           setQrStatus("error");
-          setCamError("Camera permission denied or unavailable.");
+          setCamError("Camera unavailable; enter your Employee ID below.");
         }
       }
     }
 
-    startQrCam();
+    void startQrCam();
 
     return () => {
       cancelled = true;
       if (rafId) cancelAnimationFrame(rafId);
-      if (nextTimer) clearTimeout(nextTimer);
       if (stream) stream.getTracks().forEach((t) => t.stop());
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, step]);
 
   const handleCaptureFace = () => {
@@ -318,39 +387,71 @@ export function OnboardingModal({
     if (!ctx) return;
 
     ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
-    const dataUrl = canvas.toDataURL("image/jpeg", 0.85);
-    setCapturedFace(dataUrl);
-    playFaceCaptureBeep(audioCtxRef.current);
+    canvas.toBlob(
+      (blob) => {
+        if (!blob) return;
+        const file = new File([blob], `employee-face-${Date.now()}.jpg`, {
+          type: "image/jpeg",
+        });
+        setCapturedFaceFile(file);
+        setCapturedFacePreview(URL.createObjectURL(blob));
+        playFaceCaptureBeep(audioCtxRef.current);
+      },
+      "image/jpeg",
+      0.88
+    );
   };
 
-  const handleStartOnboarding = (e: React.FormEvent) => {
+
+
+  const handleConfirmFaceAndNext = async () => {
+    if (!visitId || !capturedFaceFile || busy) return;
+    setBusy(true);
+    setCamError(null);
+    try {
+      await uploadVisitEmployeePhoto(visitId, capturedFaceFile);
+      setStep("qr");
+    } catch (err) {
+      setCamError(
+        err instanceof SystemApiError
+          ? err.message
+          : "Failed to upload employee photo."
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleStartOnboarding = async (e: React.FormEvent) => {
     e.preventDefault();
-    const target = normalizeAsrId(asrInput);
-    if (!target) {
-      setAsrError("Please enter an ASR ID.");
-      return;
-    }
-    const match = getAllAsrRecords().find(
-      (r) => normalizeAsrId(r.id) === target
-    );
-    if (!match) {
-      setAsrError("No ASR record found for this ID.");
+    if (!visitId || busy) return;
+    const clean = asrInput.replace(/\s+/g, "");
+    if (!/^\d{5}$/.test(clean)) {
+      setAsrError("Enter five numeric digits (10000–99999).");
       return;
     }
 
-    appendImmutableLog({
-      action: "ONBOARDING_STARTED",
-      target: `${match.id.slice(0, 4)} ${match.id.slice(4)} · ${match.shopName}`,
-      summary: "Face captured & employee ID QR verified for seller onboarding",
-      metadata: {
-        "Employee QR": employeeQr || "Verified",
-        "Face Capture": "Verified",
-        "Shop Name": match.shopName,
-      },
-    });
-
-    onClose();
-    router.push(`/options/onboarding/${match.id}`);
+    setBusy(true);
+    setAsrError(null);
+    try {
+      const appData = await startOrResumeOnboarding(visitId, clean);
+      saveOnboardingVisitState({
+        visitId,
+        applicationId: appData.applicationId,
+        asrId: appData.asrId,
+        initialApplication: appData,
+      });
+      onClose();
+      router.push(`/options/onboarding/${appData.asrId}`);
+    } catch (err) {
+      setAsrError(
+        err instanceof SystemApiError
+          ? err.message
+          : "Failed to start onboarding."
+      );
+    } finally {
+      setBusy(false);
+    }
   };
 
   if (!open) return null;
@@ -358,7 +459,7 @@ export function OnboardingModal({
   return (
     <div
       className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4"
-      onClick={onClose}
+      onClick={handleClose}
       role="dialog"
       aria-modal="true"
       aria-label="Seller Onboarding Verification"
@@ -386,7 +487,7 @@ export function OnboardingModal({
 
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleClose}
             className={`text-xs px-2.5 py-1 cursor-pointer ${
               isDark
                 ? "text-zinc-400 hover:text-white bg-black"
@@ -397,17 +498,16 @@ export function OnboardingModal({
           </button>
         </div>
 
-        {/* Hidden Canvas for Capture & QR Decoding */}
         <canvas ref={canvasRef} className="hidden" />
 
         {/* Step 1: Face Capture */}
         {step === "face" && (
           <div className="px-4 sm:px-6 pb-6 space-y-4">
             <div className="relative w-full aspect-[4/3] bg-black overflow-hidden">
-              {capturedFace ? (
+              {capturedFacePreview ? (
                 /* eslint-disable-next-line @next/next/no-img-element */
                 <img
-                  src={capturedFace}
+                  src={capturedFacePreview}
                   alt="Captured face preview"
                   className="w-full h-full object-cover"
                 />
@@ -420,8 +520,7 @@ export function OnboardingModal({
                 />
               )}
 
-              {/* Oval Face Alignment Guide */}
-              {!capturedFace && !camError && (
+              {!capturedFacePreview && !camError && (
                 <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
                   <div className="w-36 h-44 sm:w-40 sm:h-52 rounded-full border-2 border-white/75 shadow-[0_0_0_999px_rgba(0,0,0,0.45)]" />
                 </div>
@@ -434,11 +533,15 @@ export function OnboardingModal({
               )}
             </div>
 
-            {capturedFace ? (
+            {capturedFacePreview ? (
               <div className="flex flex-col-reverse sm:flex-row gap-2">
                 <button
                   type="button"
-                  onClick={() => setCapturedFace(null)}
+                  disabled={busy}
+                  onClick={() => {
+                    setCapturedFacePreview(null);
+                    setCapturedFaceFile(null);
+                  }}
                   className={`w-full sm:flex-1 py-2.5 text-xs font-medium uppercase tracking-wider cursor-pointer ${
                     isDark
                       ? "bg-black text-zinc-300 hover:text-white"
@@ -449,14 +552,15 @@ export function OnboardingModal({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setStep("qr")}
-                  className={`w-full sm:flex-1 py-2.5 text-xs font-semibold uppercase tracking-wider cursor-pointer whitespace-nowrap ${
+                  disabled={busy || !visitId}
+                  onClick={() => void handleConfirmFaceAndNext()}
+                  className={`w-full sm:flex-1 py-2.5 text-xs font-semibold uppercase tracking-wider cursor-pointer whitespace-nowrap disabled:opacity-50 ${
                     isDark
                       ? "bg-white text-black hover:bg-zinc-200"
                       : "bg-black text-white hover:bg-zinc-800"
                   }`}
                 >
-                  Next: Employee QR →
+                  {busy ? "Uploading..." : "Next: Employee QR →"}
                 </button>
               </div>
             ) : (
@@ -476,7 +580,7 @@ export function OnboardingModal({
           </div>
         )}
 
-        {/* Step 2: Employee ID QR Auto-Detection */}
+        {/* Step 2: Employee ID QR */}
         {step === "qr" && (
           <div className="px-4 sm:px-6 pb-6 space-y-4">
             <div className="relative w-full aspect-square bg-black overflow-hidden">
@@ -514,12 +618,50 @@ export function OnboardingModal({
                 )}
               </div>
             </div>
+
+            {badgeError && (
+              <p className="text-xs text-red-400">{badgeError}</p>
+            )}
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (manualBadgeId.trim()) {
+                  void submitBadgePayload(manualBadgeId);
+                }
+              }}
+              className="flex gap-2"
+            >
+              <input
+                type="text"
+                value={manualBadgeId}
+                onChange={(e) => setManualBadgeId(e.target.value)}
+                placeholder="Or enter badge ID (e.g. AB-27-00001-A)"
+                className={`min-w-0 flex-1 px-3 py-2 text-xs uppercase focus:outline-none ${
+                  isDark
+                    ? "bg-black text-white placeholder:text-zinc-600"
+                    : "bg-zinc-100 text-black placeholder:text-zinc-400"
+                }`}
+              />
+              <button
+                type="submit"
+                disabled={busy || !manualBadgeId.trim()}
+                className={`px-3.5 py-2 text-xs font-semibold uppercase tracking-wider cursor-pointer disabled:opacity-40 ${
+                  isDark ? "bg-white text-black" : "bg-black text-white"
+                }`}
+              >
+                Verify
+              </button>
+            </form>
           </div>
         )}
 
         {/* Step 3: Enter ASR ID & Start Onboarding */}
         {step === "asr" && (
-          <form onSubmit={handleStartOnboarding} className="px-4 sm:px-6 pb-6 space-y-4">
+          <form
+            onSubmit={handleStartOnboarding}
+            className="px-4 sm:px-6 pb-6 space-y-4"
+          >
             <div
               className={`p-3 text-xs flex items-center justify-between ${
                 isDark ? "bg-black text-zinc-300" : "bg-zinc-100 text-zinc-700"
@@ -531,55 +673,56 @@ export function OnboardingModal({
               </span>
             </div>
 
-            <div>
-              <input
-                type="text"
-                autoFocus
-                value={asrInput}
-                onChange={(e) => {
-                  setAsrInput(e.target.value);
-                  if (asrError) setAsrError(null);
-                }}
-                placeholder="Enter ASR ID (e.g. 48K2 9M73)"
-                className={`w-full rounded-none px-3.5 py-3 text-sm tabular-nums tracking-wider uppercase focus:outline-none ${
-                  isDark
-                    ? "bg-black text-white placeholder:text-zinc-600"
-                    : "bg-zinc-100 text-black placeholder:text-zinc-400"
-                }`}
-              />
-            </div>
+            <input
+              type="text"
+              autoFocus
+              value={asrInput}
+              onChange={(e) => {
+                setAsrInput(e.target.value);
+                if (asrError) setAsrError(null);
+              }}
+              placeholder="Enter 5-digit ASR ID (e.g. 61842)"
+              className={`w-full rounded-none px-3.5 py-3 text-sm tabular-nums tracking-wider focus:outline-none ${
+                isDark
+                  ? "bg-black text-white placeholder:text-zinc-600"
+                  : "bg-zinc-100 text-black placeholder:text-zinc-400"
+              }`}
+            />
 
-            <div className="flex flex-wrap gap-1.5">
-              {SAMPLE_ASR_RECORDS.map((rec) => (
-                <button
-                  key={rec.id}
-                  type="button"
-                  onClick={() => {
-                    setAsrInput(`${rec.id.slice(0, 4)} ${rec.id.slice(4)}`);
-                    setAsrError(null);
-                  }}
-                  className={`px-2.5 py-1 text-[11px] tabular-nums tracking-wider cursor-pointer ${
-                    isDark
-                      ? "bg-black text-zinc-400 hover:text-white"
-                      : "bg-zinc-100 text-zinc-600 hover:text-black"
-                  }`}
-                >
-                  {rec.id.slice(0, 4)} {rec.id.slice(4)}
-                </button>
-              ))}
-            </div>
+            {recentAsrs.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {recentAsrs.map((id) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => {
+                      setAsrInput(id);
+                      setAsrError(null);
+                    }}
+                    className={`px-2.5 py-1 text-[11px] tabular-nums tracking-wider cursor-pointer ${
+                      isDark
+                        ? "bg-black text-zinc-400 hover:text-white"
+                        : "bg-zinc-100 text-zinc-600 hover:text-black"
+                    }`}
+                  >
+                    {id}
+                  </button>
+                ))}
+              </div>
+            )}
 
             {asrError && <p className="text-xs text-red-400">{asrError}</p>}
 
             <button
               type="submit"
-              className={`w-full py-3 text-xs font-semibold uppercase tracking-widest transition-colors cursor-pointer ${
+              disabled={busy}
+              className={`w-full py-3 text-xs font-semibold uppercase tracking-widest transition-colors cursor-pointer disabled:opacity-50 ${
                 isDark
                   ? "bg-white text-black hover:bg-zinc-200"
                   : "bg-black text-white hover:bg-zinc-800"
               }`}
             >
-              Start Onboarding
+              {busy ? "Starting..." : "Start Onboarding"}
             </button>
           </form>
         )}

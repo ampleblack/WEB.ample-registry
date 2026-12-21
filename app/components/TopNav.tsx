@@ -7,12 +7,30 @@ interface TopNavProps {
   isDark: boolean;
   onToggleTheme: () => void;
   onOpenAuth: () => void;
+  signedInEmployee?: {
+    name: string;
+    employeeId: string;
+    role: string;
+  } | null;
+  tokenSecondsLeft?: number | null;
+  refreshingToken?: boolean;
+  onSignOut?: () => void;
+}
+
+function formatCountdown(totalSeconds: number): string {
+  const mins = Math.floor(totalSeconds / 60);
+  const secs = totalSeconds % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
 
 export function TopNav({
   isDark,
   onToggleTheme,
   onOpenAuth,
+  signedInEmployee,
+  tokenSecondsLeft,
+  refreshingToken,
+  onSignOut,
 }: TopNavProps) {
   return (
     <header className="w-full px-4 sm:px-6 md:px-10 py-3.5 sm:py-4 flex items-center justify-between text-[13px] relative z-30">
@@ -85,17 +103,64 @@ export function TopNav({
           )}
         </button>
 
-        <button
-          type="button"
-          onClick={onOpenAuth}
-          className={`font-semibold text-xs sm:text-[13px] px-4 py-2 rounded-full transition-colors cursor-pointer ${
-            isDark
-              ? "bg-white text-black hover:bg-zinc-200"
-              : "bg-black text-white hover:bg-zinc-800"
-          }`}
-        >
-          Sign in
-        </button>
+        {signedInEmployee ? (
+          <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap justify-end">
+            {tokenSecondsLeft !== undefined && tokenSecondsLeft !== null && (
+              <span
+                title="Access token expiry (auto-refreshes before expiry)"
+                className={`text-[11px] sm:text-xs font-mono tabular-nums px-2.5 py-1.5 rounded-full whitespace-nowrap ${
+                  refreshingToken
+                    ? isDark
+                      ? "bg-amber-500/15 text-amber-300"
+                      : "bg-amber-500/15 text-amber-700"
+                    : tokenSecondsLeft <= 30
+                      ? isDark
+                        ? "bg-amber-500/15 text-amber-300"
+                        : "bg-amber-500/15 text-amber-700"
+                      : isDark
+                        ? "bg-white/10 text-zinc-300"
+                        : "bg-black/5 text-zinc-700"
+                }`}
+              >
+                {refreshingToken ? "Refreshing..." : formatCountdown(tokenSecondsLeft)}
+              </span>
+            )}
+            <span
+              className={`text-xs sm:text-[13px] font-medium truncate max-w-[120px] sm:max-w-[200px] px-3 py-1.5 rounded-full ${
+                isDark
+                  ? "bg-white/10 text-zinc-100"
+                  : "bg-black/5 text-zinc-900"
+              }`}
+            >
+              {signedInEmployee.name}
+            </span>
+            {onSignOut && (
+              <button
+                type="button"
+                onClick={onSignOut}
+                className={`text-xs px-3 py-2 rounded-full transition-colors cursor-pointer whitespace-nowrap ${
+                  isDark
+                    ? "bg-white/10 text-zinc-300 hover:text-white hover:bg-white/15"
+                    : "bg-black/5 text-zinc-700 hover:text-black hover:bg-black/10"
+                }`}
+              >
+                Sign out
+              </button>
+            )}
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={onOpenAuth}
+            className={`font-semibold text-xs sm:text-[13px] px-4 py-2 rounded-full transition-colors cursor-pointer ${
+              isDark
+                ? "bg-white text-black hover:bg-zinc-200"
+                : "bg-black text-white hover:bg-zinc-800"
+            }`}
+          >
+            Sign in
+          </button>
+        )}
       </div>
     </header>
   );

@@ -98,7 +98,7 @@ export function RealtimeOsmMap({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [storeCoords.lat, storeCoords.lng, storeName]);
 
-  // Update tile layer & store marker styling when theme changes
+  // Update tile layer & container class when theme changes
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
@@ -184,7 +184,7 @@ export function RealtimeOsmMap({
   return (
     <div
       ref={containerRef}
-      className={`w-full h-full min-h-[440px] lg:min-h-[560px] z-0 ${
+      className={`w-full h-full min-h-[320px] z-0 ${
         isDark ? "osm-dark-tiles" : ""
       }`}
     />

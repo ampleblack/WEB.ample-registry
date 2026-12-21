@@ -1,29 +1,18 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useCallback } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { TopNav } from "./TopNav";
-import { QrScannerModal } from "./QrScannerModal";
-import { saveAsrRecord } from "../lib/asrStore";
-import { appendImmutableLog } from "../lib/logStore";
-
-const DIGITS = "0123456789";
-const LETTERS = "ABCDEFGHJKLMNPQRSTUVWXYZ";
-
-function generateAsrId(): string {
-  const chars: string[] = [];
-  for (let i = 0; i < 6; i++) {
-    chars.push(DIGITS[Math.floor(Math.random() * DIGITS.length)]);
-  }
-  for (let i = 0; i < 2; i++) {
-    chars.push(LETTERS[Math.floor(Math.random() * LETTERS.length)]);
-  }
-  for (let i = chars.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [chars[i], chars[j]] = [chars[j], chars[i]];
-  }
-  return chars.join("");
-}
+import {
+  getAccessTokenRemainingSeconds,
+  getSystemSession,
+  logoutSystemSession,
+  refreshSystemSession,
+  SystemApiError,
+  systemFetch,
+  type SystemAuthSession,
+} from "../lib/systemAuth";
 
 interface FormState {
   shopName: string;
@@ -49,6 +38,33 @@ const INITIAL_FORM: FormState = {
   role: "",
 };
 
+interface GeneratedAsr {
+  asrId: string;
+  generationId: string;
+  state: "generated";
+  expiresAt: string;
+}
+
+interface LockedAsr {
+  asrId: string;
+  lockId: string;
+  state: "locked";
+  lockedBy: string;
+  lockedAt: string;
+}
+
+interface CreatedAsrResult {
+  asrId: string;
+  storeName: string;
+  sellerId: string;
+  state: string;
+  registryStatus: string;
+  invitationVerified: boolean;
+  businessStatus: string;
+  registeredAt: string;
+  createdBy: string;
+}
+
 function playSuccessChime() {
   try {
     const AudioCtx =
@@ -68,8 +84,8 @@ function playSuccessChime() {
     masterGain.connect(ctx.destination);
 
     const notes = [
-      { freq: 783.99, start: 0, duration: 0.14, gain: 0.42 }, // G5
-      { freq: 1046.5, start: 0.09, duration: 0.42, gain: 0.48 }, // C6
+      { freq: 783.99, start: 0, duration: 0.14, gain: 0.42 },
+      { freq: 1046.5, start: 0.09, duration: 0.42, gain: 0.48 },
     ];
 
     for (const note of notes) {
@@ -97,7 +113,13 @@ function playSuccessChime() {
     }
 
     setTimeout(() => {
-      void ctx.close();
+      try {
+        if (ctx.state === "running") {
+          void ctx.close().catch(() => {});
+        }
+      } catch {
+        // Ignore AudioContext close errors
+      }
     }, 800);
   } catch {
     // Ignore audio errors if blocked by browser policy
@@ -105,12 +127,56 @@ function playSuccessChime() {
 }
 
 export function CreateAsrClient() {
+  const router = useRouter();
   const [isDark, setIsDark] = useState(true);
-  const [authOpen, setAuthOpen] = useState(false);
+  const [session, setSession] = useState<SystemAuthSession | null>(null);
+  const [tokenSecondsLeft, setTokenSecondsLeft] = useState<number | null>(null);
+
   const [asrId, setAsrId] = useState<string>("");
+  const [generationId, setGenerationId] = useState<string | null>(null);
+  const [lockId, setLockId] = useState<string | null>(null);
   const [idLocked, setIdLocked] = useState(false);
+  const [savedLocks, setSavedLocks] = useState<LockedAsr[]>([]);
+
+  const [asrBusy, setAsrBusy] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
   const [form, setForm] = useState<FormState>(INITIAL_FORM);
-  const [submitted, setSubmitted] = useState(false);
+  const [createdResult, setCreatedResult] = useState<CreatedAsrResult | null>(
+    null
+  );
+
+  const generateNewCandidate = useCallback(async () => {
+    setAsrBusy(true);
+    setErrorMsg(null);
+    try {
+      const data = await systemFetch<GeneratedAsr>("/asr-codes/generate", {
+        method: "POST",
+      });
+      setAsrId(data.asrId);
+      setGenerationId(data.generationId);
+      setLockId(null);
+      setIdLocked(false);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof SystemApiError
+          ? err.message
+          : "Failed to generate ASR code."
+      );
+    } finally {
+      setAsrBusy(false);
+    }
+  }, []);
+
+  const loadLocks = useCallback(async () => {
+    try {
+      const data = await systemFetch<{ items: LockedAsr[] }>("/asr-codes/locks");
+      setSavedLocks(data.items);
+    } catch {
+      // Ignore lock recovery failure on initial load
+    }
+  }, []);
 
   useEffect(() => {
     const saved = window.localStorage.getItem("ample-theme");
@@ -118,8 +184,40 @@ export function CreateAsrClient() {
       // eslint-disable-next-line react-hooks/set-state-in-effect
       setIsDark(false);
     }
-    setAsrId(generateAsrId());
-  }, []);
+
+    const current = getSystemSession();
+    if (!current) {
+      router.push("/");
+      return;
+    }
+    setSession(current);
+    setTokenSecondsLeft(getAccessTokenRemainingSeconds(current));
+    void loadLocks();
+    void generateNewCandidate();
+  }, [router, loadLocks, generateNewCandidate]);
+
+  useEffect(() => {
+    if (!session) return;
+    let refreshing = false;
+    const interval = window.setInterval(async () => {
+      const latest = getSystemSession();
+      if (!latest) return;
+      const remaining = getAccessTokenRemainingSeconds(latest);
+      setTokenSecondsLeft(remaining);
+      if (remaining !== null && remaining <= 15 && !refreshing) {
+        refreshing = true;
+        const refreshed = await refreshSystemSession();
+        if (refreshed) {
+          setSession(refreshed);
+          setTokenSecondsLeft(getAccessTokenRemainingSeconds(refreshed));
+        } else {
+          router.push("/");
+        }
+        refreshing = false;
+      }
+    }, 1000);
+    return () => window.clearInterval(interval);
+  }, [session, router]);
 
   const handleToggleTheme = () => {
     setIsDark((prev) => {
@@ -131,48 +229,148 @@ export function CreateAsrClient() {
 
   const updateField = (key: keyof FormState, value: string) => {
     setForm((prev) => ({ ...prev, [key]: value }));
+    if (errorMsg) setErrorMsg(null);
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleLockToggle = async () => {
+    if (!asrId || asrBusy) return;
+    setAsrBusy(true);
+    setErrorMsg(null);
+
+    try {
+      if (!idLocked) {
+        if (!generationId) {
+          throw new Error("Generate an ASR preview first.");
+        }
+        const locked = await systemFetch<LockedAsr>(
+          `/asr-codes/${asrId}/lock`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ generationId }),
+          }
+        );
+        setLockId(locked.lockId);
+        setIdLocked(true);
+        void loadLocks();
+      } else {
+        if (!lockId) return;
+        await systemFetch<{ asrId: string; state: string }>(
+          `/asr-codes/${asrId}/unlock`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ lockId }),
+          }
+        );
+        setLockId(null);
+        setIdLocked(false);
+        void loadLocks();
+        await generateNewCandidate();
+      }
+    } catch (err) {
+      setErrorMsg(
+        err instanceof SystemApiError || err instanceof Error
+          ? err.message
+          : "Unable to update ASR lock."
+      );
+    } finally {
+      setAsrBusy(false);
+    }
+  };
+
+  const handleRestoreLock = (item: LockedAsr) => {
+    setAsrId(item.asrId);
+    setLockId(item.lockId);
+    setGenerationId(null);
+    setIdLocked(true);
+    setErrorMsg(null);
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    saveAsrRecord({
-      id: asrId,
-      shopName: form.shopName,
-      locality: form.locality,
-      address: form.address,
-      mainProducts: form.mainProducts,
-      primaryMobile: form.primaryMobile,
-      secondaryMobile: form.secondaryMobile,
-      email: form.email,
-      interviewedName: form.interviewedName,
-      role: form.role,
-      createdAt: new Date().toLocaleDateString("en-GB", {
-        day: "2-digit",
-        month: "short",
-        year: "numeric",
-      }),
-      status: "Active",
-    });
-    appendImmutableLog({
-      action: "CREATE_ASR",
-      target: `${asrId.slice(0, 4)} ${asrId.slice(4)} · ${form.shopName}`,
-      summary: "Registered new ASR record in registry",
-      metadata: {
-        "Shop Name": form.shopName,
-        Locality: form.locality,
-        Contact: `${form.interviewedName} (${form.role})`,
-      },
-    });
-    playSuccessChime();
-    setSubmitted(true);
+    if (submitting) return;
+    setErrorMsg(null);
+
+    const mainProducts = form.mainProducts
+      .split(",")
+      .map((p) => p.trim())
+      .filter(Boolean);
+
+    if (mainProducts.length === 0) {
+      setErrorMsg("Enter at least one main product.");
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      let activeLockId = lockId;
+      if (!idLocked || !activeLockId) {
+        if (!asrId || !generationId) {
+          throw new Error("Generate and lock an ASR ID first.");
+        }
+        const locked = await systemFetch<LockedAsr>(
+          `/asr-codes/${asrId}/lock`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ generationId }),
+          }
+        );
+        activeLockId = locked.lockId;
+        setLockId(activeLockId);
+        setIdLocked(true);
+      }
+
+      const cleanPrimary = form.primaryMobile.replace(/\s+/g, "");
+      const cleanSecondary = form.secondaryMobile.replace(/\s+/g, "");
+
+      const created = await systemFetch<CreatedAsrResult>("/asrs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          asrId,
+          lockId: activeLockId,
+          shop: {
+            name: form.shopName.trim(),
+            locality: form.locality.trim(),
+            address: form.address.trim(),
+            mainProducts,
+          },
+          contact: {
+            primaryMobile: cleanPrimary,
+            secondaryMobile: cleanSecondary || null,
+            primaryEmail: form.email.trim(),
+            interviewedPerson: {
+              name: form.interviewedName.trim(),
+              role: form.role.trim(),
+            },
+          },
+        }),
+      });
+
+      playSuccessChime();
+      setCreatedResult(created);
+      setLockId(null);
+      setGenerationId(null);
+      setIdLocked(false);
+      void loadLocks();
+    } catch (err) {
+      setErrorMsg(
+        err instanceof SystemApiError || err instanceof Error
+          ? err.message
+          : "Failed to create ASR."
+      );
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const handleReset = () => {
     setForm(INITIAL_FORM);
-    if (!idLocked) {
-      setAsrId(generateAsrId());
-    }
-    setSubmitted(false);
+    setCreatedResult(null);
+    setErrorMsg(null);
+    void generateNewCandidate();
   };
 
   const inputClass = `w-full rounded-none px-3.5 py-2.5 text-sm focus:outline-none transition-colors ${
@@ -195,7 +393,13 @@ export function CreateAsrClient() {
       <TopNav
         isDark={isDark}
         onToggleTheme={handleToggleTheme}
-        onOpenAuth={() => setAuthOpen(true)}
+        onOpenAuth={() => router.push("/")}
+        signedInEmployee={session?.employee ?? null}
+        tokenSecondsLeft={tokenSecondsLeft}
+        onSignOut={async () => {
+          await logoutSystemSession();
+          router.push("/");
+        }}
       />
 
       <main className="flex-1 w-full max-w-3xl mx-auto px-4 sm:px-6 md:px-10 pt-6 sm:pt-8 pb-16 sm:pb-20">
@@ -215,22 +419,18 @@ export function CreateAsrClient() {
             <h1 className="text-2xl font-medium tracking-tight">Create ASR</h1>
           </div>
 
-          {/* Simple & Unique ASR ID Container */}
+          {/* 5-Digit ASR ID Container */}
           <div
             className={`rounded-none pl-4 pr-2 py-2 flex items-center justify-between sm:justify-start gap-4 w-full sm:w-auto ${
               isDark ? "bg-zinc-900" : "bg-zinc-100"
             }`}
           >
             <div>
-              <span
-                className={`block text-[10px] uppercase tracking-[0.14em] ${
-                  isDark ? "text-zinc-500" : "text-zinc-500"
-                }`}
-              >
-                {idLocked ? "ASR ID · Locked" : "ASR ID"}
+              <span className="block text-[10px] uppercase tracking-[0.14em] text-zinc-500">
+                {idLocked ? "ASR ID · Locked" : "ASR ID · Preview"}
               </span>
-              <span className="text-lg font-medium tabular-nums tracking-[0.14em]">
-                {asrId ? `${asrId.slice(0, 4)} ${asrId.slice(4)}` : "———— ————"}
+              <span className="text-lg font-medium tabular-nums tracking-[0.16em]">
+                {asrId || "—————"}
               </span>
             </div>
 
@@ -238,10 +438,11 @@ export function CreateAsrClient() {
               {!idLocked && (
                 <button
                   type="button"
-                  onClick={() => setAsrId(generateAsrId())}
+                  disabled={asrBusy}
+                  onClick={() => void generateNewCandidate()}
                   aria-label="Regenerate ASR ID"
                   title="Regenerate ASR ID"
-                  className={`rounded-none w-8 h-8 flex items-center justify-center transition-colors cursor-pointer ${
+                  className={`rounded-none w-8 h-8 flex items-center justify-center transition-colors cursor-pointer disabled:opacity-40 ${
                     isDark
                       ? "text-zinc-400 hover:text-white hover:bg-black"
                       : "text-zinc-500 hover:text-black hover:bg-white"
@@ -261,10 +462,11 @@ export function CreateAsrClient() {
 
               <button
                 type="button"
-                onClick={() => setIdLocked((prev) => !prev)}
+                disabled={asrBusy || !asrId}
+                onClick={() => void handleLockToggle()}
                 aria-label={idLocked ? "Unlock ASR ID" : "Lock ASR ID"}
                 title={idLocked ? "Unlock ASR ID" : "Lock ASR ID"}
-                className={`rounded-none w-8 h-8 flex items-center justify-center transition-colors cursor-pointer ${
+                className={`rounded-none w-8 h-8 flex items-center justify-center transition-colors cursor-pointer disabled:opacity-40 ${
                   idLocked
                     ? isDark
                       ? "bg-white text-black"
@@ -313,13 +515,49 @@ export function CreateAsrClient() {
           </div>
         </div>
 
-        {submitted ? (
+        {/* Saved Locks Recovery */}
+        {!createdResult && savedLocks.length > 0 && (
+          <div
+            className={`mb-6 px-4 py-3 flex flex-wrap items-center gap-2 text-xs ${
+              isDark ? "bg-zinc-900/70 text-zinc-300" : "bg-zinc-100 text-zinc-700"
+            }`}
+          >
+            <span className="uppercase tracking-wider text-[10px] text-zinc-500 mr-1">
+              Your locks:
+            </span>
+            {savedLocks.map((item) => (
+              <button
+                key={item.lockId}
+                type="button"
+                onClick={() => handleRestoreLock(item)}
+                className={`px-2.5 py-1 font-mono tabular-nums transition-colors cursor-pointer ${
+                  asrId === item.asrId && idLocked
+                    ? isDark
+                      ? "bg-white text-black"
+                      : "bg-black text-white"
+                    : isDark
+                      ? "bg-black text-zinc-300 hover:text-white"
+                      : "bg-white text-zinc-700 hover:text-black"
+                }`}
+              >
+                {item.asrId}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {errorMsg && (
+          <div className="mb-6 px-4 py-3 bg-red-500/10 text-red-400 text-xs">
+            {errorMsg}
+          </div>
+        )}
+
+        {createdResult ? (
           <div
             className={`rounded-none py-14 px-6 flex flex-col items-center justify-center text-center ${
               isDark ? "bg-zinc-900" : "bg-zinc-100"
             }`}
           >
-            {/* Animated Success Tick */}
             <div
               className={`animate-success-ring w-16 h-16 flex items-center justify-center mb-6 ${
                 isDark ? "bg-white text-black" : "bg-black text-white"
@@ -337,16 +575,19 @@ export function CreateAsrClient() {
               </svg>
             </div>
 
-            <span
-              className={`text-[10px] uppercase tracking-[0.2em] mb-2 ${
-                isDark ? "text-zinc-500" : "text-zinc-500"
-              }`}
-            >
-              ASR Created
+            <span className="text-[10px] uppercase tracking-[0.2em] mb-2 text-zinc-500">
+              ASR Created · {createdResult.sellerId}
             </span>
 
             <p className="text-3xl sm:text-4xl font-medium tabular-nums tracking-[0.16em]">
-              {asrId ? `${asrId.slice(0, 4)} ${asrId.slice(4)}` : ""}
+              {createdResult.asrId}
+            </p>
+            <p
+              className={`mt-2 text-sm ${
+                isDark ? "text-zinc-400" : "text-zinc-600"
+              }`}
+            >
+              {createdResult.storeName} · {createdResult.businessStatus}
             </p>
 
             <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 mt-8 w-full sm:w-auto">
@@ -394,7 +635,7 @@ export function CreateAsrClient() {
                     required
                     value={form.shopName}
                     onChange={(e) => updateField("shopName", e.target.value)}
-                    placeholder="e.g. Sharma Electronics"
+                    placeholder="e.g. Urban Sole Studio"
                     className={inputClass}
                   />
                 </div>
@@ -409,7 +650,7 @@ export function CreateAsrClient() {
                     required
                     value={form.locality}
                     onChange={(e) => updateField("locality", e.target.value)}
-                    placeholder="e.g. Lajpat Nagar Market"
+                    placeholder="e.g. Linking Road, Bandra"
                     className={inputClass}
                   />
                 </div>
@@ -440,7 +681,7 @@ export function CreateAsrClient() {
                   required
                   value={form.mainProducts}
                   onChange={(e) => updateField("mainProducts", e.target.value)}
-                  placeholder="e.g. Apparel, footwear, accessories"
+                  placeholder="e.g. Sneakers, Leather loafers, Shoe care kits"
                   className={inputClass}
                 />
               </div>
@@ -467,7 +708,7 @@ export function CreateAsrClient() {
                     onChange={(e) =>
                       updateField("primaryMobile", e.target.value)
                     }
-                    placeholder="+91 98765 43210"
+                    placeholder="+919820455190"
                     className={inputClass}
                   />
                 </div>
@@ -499,7 +740,7 @@ export function CreateAsrClient() {
                   required
                   value={form.email}
                   onChange={(e) => updateField("email", e.target.value)}
-                  placeholder="contact@business.com"
+                  placeholder="store@urbansole.in"
                   className={inputClass}
                 />
               </div>
@@ -543,21 +784,19 @@ export function CreateAsrClient() {
             <div className="pt-2 flex items-center justify-end gap-3">
               <button
                 type="submit"
-                className={`w-full sm:w-auto rounded-none px-7 py-3 text-xs font-semibold uppercase tracking-widest transition-colors cursor-pointer ${
+                disabled={submitting || asrBusy}
+                className={`w-full sm:w-auto rounded-none px-7 py-3 text-xs font-semibold uppercase tracking-widest transition-colors cursor-pointer disabled:opacity-50 ${
                   isDark
                     ? "bg-white text-black hover:bg-zinc-200"
                     : "bg-black text-white hover:bg-zinc-800"
                 }`}
               >
-                Create ASR
+                {submitting ? "Creating..." : "Create ASR"}
               </button>
             </div>
           </form>
         )}
       </main>
-
-      {/* Borderless Realtime QR Code Scanner */}
-      <QrScannerModal open={authOpen} onClose={() => setAuthOpen(false)} />
     </div>
   );
 }

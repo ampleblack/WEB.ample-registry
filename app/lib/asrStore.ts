@@ -127,6 +127,113 @@ export const SAMPLE_ASR_RECORDS: AsrRecord[] = [
     status: "Active",
     coordinates: { lat: 19.0607, lng: 72.8362, zone: "Mumbai West · Bandra" },
   },
+  {
+    id: "29T54L88",
+    shopName: "Brahmaputra Craft House",
+    locality: "Fancy Bazaar, Guwahati",
+    address: "2nd Floor, MG Road, Fancy Bazaar, Guwahati, Assam 781001",
+    mainProducts: "Handloom sarees, ethnic wear",
+    primaryMobile: "+91 94350 77218",
+    secondaryMobile: "+91 94350 77219",
+    email: "onboarding@brahmaputracraft.in",
+    interviewedName: "Ananya Das",
+    role: "Proprietor",
+    createdAt: "19 Dec 2026",
+    status: "Pending",
+    coordinates: { lat: 26.1856, lng: 91.7412, zone: "Fancy Bazaar · Guwahati" },
+    k1Form: {
+      mode: "pdf",
+      pdfName: "K1_Brahmaputra_Craft.pdf",
+      filedAt: "19 Dec 2026 · 11:20 AM",
+    },
+    businessDetails: {
+      legalName: "Brahmaputra Craft House Proprietorship",
+      businessType: "Sole Proprietorship",
+      authorisedRep: "Ananya Das",
+      productCategories: "Handloom sarees, Ethnic wear",
+      businessEmail: "compliance@brahmaputracraft.in",
+      registeredAddress: "MG Road, Fancy Bazaar, Guwahati 781001",
+      interviewedName: "Ananya Das",
+      interviewedRole: "Proprietor",
+      interviewedEmail: "ananya@brahmaputracraft.in",
+      interviewedAddress: "Uzan Bazaar, Guwahati 781001",
+      licences: [
+        {
+          id: "lic-1",
+          type: "GSTIN",
+          number: "18AAAPB4821K1Z5",
+          expiryDate: "Perpetual",
+          docName: "gst_certificate.pdf",
+        },
+        {
+          id: "lic-2",
+          type: "Trade Licence",
+          number: "GMC/TL/2026/09412",
+          expiryDate: "31 Mar 2027",
+          docName: "gmc_trade_licence.pdf",
+        },
+      ],
+      verifiedAt: "19 Dec 2026 · 11:45 AM",
+    },
+  },
+  {
+    id: "85M19K42",
+    shopName: "Northeast Audio & Tech",
+    locality: "GS Road, Dispur",
+    address: "Shop 14, Hub Mall, GS Road, Dispur, Guwahati 781005",
+    mainProducts: "Audio gear, smartwatches, cables, mobile accessories",
+    primaryMobile: "+91 97061 33904",
+    secondaryMobile: "",
+    email: "ops@neaudio.in",
+    interviewedName: "Vikram Kalita",
+    role: "Co-Founder",
+    createdAt: "18 Dec 2026",
+    status: "Under review",
+    coordinates: { lat: 26.1433, lng: 91.7898, zone: "GS Road · Dispur, Guwahati" },
+    k1Form: {
+      mode: "photos",
+      filedAt: "18 Dec 2026 · 04:15 PM",
+    },
+    businessDetails: {
+      legalName: "Northeast Audio & Tech LLP",
+      businessType: "LLP",
+      authorisedRep: "Vikram Kalita",
+      productCategories: "Audio gear, Smartwatches, Cables, Mobile accessories",
+      businessEmail: "finance@neaudio.in",
+      registeredAddress: "Shop 14, Hub Mall, GS Road, Dispur 781005",
+      interviewedName: "Vikram Kalita",
+      interviewedRole: "Co-Founder",
+      interviewedEmail: "vikram@neaudio.in",
+      interviewedAddress: "Zoo Road, Guwahati 781024",
+      licences: [
+        {
+          id: "lic-3",
+          type: "GSTIN",
+          number: "18AABFN9104M1Z2",
+          expiryDate: "Perpetual",
+          docName: "llp_gstin.pdf",
+        },
+      ],
+      verifiedAt: "18 Dec 2026 · 05:05 PM",
+    },
+    sellingSetup: {
+      accountHolder: "Northeast Audio & Tech LLP",
+      accountNumber: "XXXX XXXX 4821",
+      ifsc: "HDFC0001842",
+      settlementCycle: "T+2 Business Days",
+      pickupFromShop: true,
+      pickupAddress: "Shop 14, Hub Mall, GS Road, Dispur 781005",
+      pickupContact: "+91 97061 33904",
+      pickupTimings: "10:30 AM – 06:30 PM",
+      pickupDays: "Mon – Sat",
+      orderCutoff: "04:00 PM",
+      packagingMode: "Ample Standard Box",
+      returnAddress: "Shop 14, Hub Mall, GS Road, Dispur 781005",
+      termsAccepted: true,
+      submittedBy: "Vikram Kalita",
+      submittedAt: "18 Dec 2026 · 05:40 PM",
+    },
+  },
 ];
 
 const STORAGE_KEY = "ample-asr-records";
@@ -330,4 +437,26 @@ export function saveSellingDraft(
   };
   saveAsrRecord(updated);
   return updated;
+}
+
+export function updateAsrStatus(
+  id: string,
+  status: AsrRecord["status"]
+): AsrRecord | null {
+  const all = getAllAsrRecords();
+  const target = all.find((r) => normalizeAsrId(r.id) === normalizeAsrId(id));
+  if (!target) return null;
+  const updated: AsrRecord = {
+    ...target,
+    status,
+  };
+  saveAsrRecord(updated);
+  return updated;
+}
+
+export function getMerchantCategories(record: AsrRecord): string[] {
+  return record.mainProducts
+    .split(",")
+    .map((c) => c.trim())
+    .filter(Boolean);
 }
